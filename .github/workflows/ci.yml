@@ -15,12 +15,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      TURBO_LEAN_HOME: ${{ runner.temp }}/turbo-lean-home
       TURBO_LEAN_NO_DAEMON: "1"
       TURBO_LEAN_TELEMETRY: "off"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Configure TURBO_LEAN_HOME
+        run: |
+          mkdir -p "${{ runner.temp }}/turbo-lean-home"
+          echo "TURBO_LEAN_HOME=${{ runner.temp }}/turbo-lean-home" >> "$GITHUB_ENV"
 
       - name: Cache elan & Lean build artifacts
         uses: actions/cache@v4
