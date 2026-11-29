@@ -1,0 +1,22 @@
+# turbo-lean policy configuration for Th0rgal/lean-sys
+# Admits lean-sys's leaf POSIX C shim externs (c/lean_sys_shim.c) and the single
+# kernel-gated unsafe FFI constructor BorrowedSlice.unsafeFromRawParts?.
+
+[ffi]
+allow = [
+  "LeanSys.Posix=LeanSys.Posix.rawOpenFlock=leansys_open_flock",
+  "LeanSys.Posix=LeanSys.Posix.rawFsCloneOrLink=leansys_fs_clone_or_link",
+  "LeanSys.Posix=LeanSys.Posix.rawWriteAll=leansys_write_all",
+  "LeanSys.Posix=LeanSys.Posix.rawPreadBa=leansys_pread_ba",
+  "LeanSys.Posix=LeanSys.Posix.rawSpawnGroup=leansys_spawn_group",
+  "LeanSys.Posix=LeanSys.Posix.rawKillWaitGroup=leansys_kill_wait_group",
+  "LeanSys.Posix=LeanSys.Posix.rawNetListen=leansys_net_listen",
+  "LeanSys.Posix=LeanSys.Posix.rawNetAcceptPoll=leansys_net_accept_poll",
+  "LeanSys.Posix=LeanSys.Posix.rawPtrRead=leansys_ptr_read",
+  "LeanSys.Posix=LeanSys.Posix.rawPtrLoadIO=leansys_ptr_load_io",
+]
+
+[unsafe]
+allow = [
+  "LeanSys.Posix.BorrowedSlice.unsafeFromRawParts?",
+]
