@@ -11,8 +11,12 @@ if [[ "${1:-}" == "--sync-docs" ]]; then
 fi
 python3 scripts/sync_docs_inventory.py --check
 
-echo "[1/5] Building lean-sys (supportInterpreter := false, libleanrt.a only)..."
-lake build
+echo "[1/5] Building lean-sys via turbo-lean (supportInterpreter := false, libleanrt.a only)..."
+if ! command -v turbo-lean >/dev/null 2>&1; then
+  echo "ERROR: turbo-lean is required in PATH to build lean-sys!" >&2
+  exit 1
+fi
+turbo-lean build --project-dir "$ROOT_DIR"
 
 echo "[2/5] Running lean-sys-core self-test (40 C-ABI gates + WAL/CAS/Reflink/SigV4/Unix/CgroupV2/IoUring/MmapArena/Codec/Reactor/Sandbox)..."
 ./.lake/build/bin/lean-sys-core self-test

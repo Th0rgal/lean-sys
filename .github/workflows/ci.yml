@@ -14,9 +14,17 @@ jobs:
     name: Lean 4.35.0 + C-ABI + Rust Crate Suite
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      TURBO_LEAN_NO_DAEMON: "1"
+      TURBO_LEAN_TELEMETRY: "off"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Configure TURBO_LEAN_HOME
+        run: |
+          mkdir -p "${{ runner.temp }}/turbo-lean-home"
+          echo "TURBO_LEAN_HOME=${{ runner.temp }}/turbo-lean-home" >> "$GITHUB_ENV"
 
       - name: Cache elan & Lean build artifacts
         uses: actions/cache@v4
@@ -28,11 +36,22 @@ jobs:
           restore-keys: |
             lean-${{ runner.os }}-${{ hashFiles('lean-toolchain') }}-
 
+      - name: Cache turbo-lean CAS (TURBO_LEAN_HOME)
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.TURBO_LEAN_HOME }}
+          key: turbo-lean-home-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain', 'lakefile.lean', 'lake-manifest.json', 'turbo-lean.toml', 'LeanSys.lean', 'LeanSys/**/*.lean', 'c/lean_sys_shim.c') }}
+          restore-keys: |
+            turbo-lean-home-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain', 'lakefile.lean', 'lake-manifest.json', 'turbo-lean.toml') }}-
+            turbo-lean-home-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain') }}-
+            turbo-lean-home-${{ runner.os }}-${{ runner.arch }}-
+
       - name: Install elan and Lean 4.35.0 toolchain
         run: |
           if [ ! -x "$HOME/.elan/bin/lake" ]; then
             curl https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -sSf | sh -s -- -y --default-toolchain none
           fi
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
           export PATH="$HOME/.elan/bin:$PATH"
           elan toolchain install "$(cat lean-toolchain)"
 
@@ -51,18 +70,27 @@ jobs:
           restore-keys: |
             cargo-${{ runner.os }}-
 
-      - name: Install & cache turbo-lean spec auditor
-        uses: Th0rgal/turbo-lean@3fea4a72fcd6d55cfe172c6b5a2651ad6dea1ef6
+      - name: Install & cache turbo-lean
+        uses: Th0rgal/turbo-lean@c5c84b1d02b1c42ef6dfbe9f088f9a1705df1388
         with:
           project-dir: "."
           command: cache-only
+          cache-key-prefix: "turbo-lean-tlpack"
 
-      - name: Run Lean 4 CI verification gates (build, self-test, bench, turbo-lean 55/55 spec audit, TCB & shim hygiene)
+      - name: Run Lean 4 CI verification gates (turbo-lean build, self-test, bench, spec audit, TCB & shim hygiene)
         run: |
           export PATH="$HOME/.elan/bin:$PATH"
+          mkdir -p "$TURBO_LEAN_HOME"
           sudo prlimit --pid=$$ --nofile=131072:131072 || true
           ulimit -n 131072 || ulimit -n "$(ulimit -Hn)"
           ./scripts/ci_verify.sh
+
+      - name: Prune turbo-lean CAS before cache save
+        if: always()
+        run: |
+          if command -v turbo-lean >/dev/null 2>&1 && [ -d "$TURBO_LEAN_HOME" ]; then
+            turbo-lean --json gc --max-reclaimable-bytes 2147483648 || true
+          fi
 
       - name: Run Rust build, warnings check, and C-ABI integration tests
         env:
