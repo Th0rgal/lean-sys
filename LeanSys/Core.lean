@@ -322,7 +322,9 @@ def selfTestWave1Features (testDir : String) : IO UInt32 := do
       IO.eprintln "[lean-sys-core] FAIL: unixListen unlinked existing regular file!"
       return 1
     discard <| unlinkFile guardRegFile
-  let sockPath := s!"/tmp/lsys-{← IO.monoNanosNow}.sock"
+  -- Exercise the largest socket path accepted by the shared Unix path validator.
+  let sockPrefix := s!"/tmp/lsys-{← IO.monoNanosNow}-"
+  let sockPath := sockPrefix ++ String.ofList (List.replicate (103 - sockPrefix.utf8ByteSize) 's')
   let .ok uxListen ← unixListen sockPath 16
     | do IO.eprintln "[lean-sys-core] FAIL: unixListen"; return 1
   match ← unixListen sockPath 4 with
