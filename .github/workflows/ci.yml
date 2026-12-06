@@ -90,7 +90,7 @@ jobs:
             cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain') }}-
 
       - name: Install & cache turbo-lean
-        uses: Th0rgal/turbo-lean@3b2062961ed605187967b8686c3cf6da6fc3285c
+        uses: Th0rgal/turbo-lean@a49cea4b3c47b8267bcbd844b5f96adfb36f6a70
         with:
           project-dir: "."
           command: cache-only
