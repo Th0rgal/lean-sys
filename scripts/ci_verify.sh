@@ -16,7 +16,7 @@ if ! command -v turbo-lean >/dev/null 2>&1; then
   echo "ERROR: turbo-lean is required in PATH to build lean-sys!" >&2
   exit 1
 fi
-turbo-lean build --project-dir "$ROOT_DIR"
+turbo-lean build --project-dir "$ROOT_DIR" --trust-domain "${TURBO_LEAN_TRUST_DOMAIN:-untrusted}"
 
 echo "[2/5] Running lean-sys-core self-test (40 C-ABI gates + WAL/CAS/Reflink/SigV4/Unix/CgroupV2/IoUring/MmapArena/Codec/Reactor/Sandbox)..."
 ./.lake/build/bin/lean-sys-core self-test

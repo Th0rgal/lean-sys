@@ -5,7 +5,6 @@ on:
     branches:
       - main
   pull_request:
-  workflow_dispatch:
 
 permissions:
   contents: read
@@ -13,9 +12,10 @@ permissions:
 jobs:
   lean-and-rust:
     name: Lean 4.36.0 + C-ABI + Rust Crate Suite
-    runs-on: ${{ vars.LEAN_SYS_LEAN_RUNNERS == 'true' && github.repository == 'Th0rgal/lean-sys' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-4vcpu-ubuntu-2604' || 'ubuntu-latest' }}
+    runs-on: ${{ vars.LEAN_SYS_LEAN_RUNNERS == 'true' && github.repository == 'Th0rgal/lean-sys' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && github.event_name == 'push' || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-4vcpu-ubuntu-2604' || 'ubuntu-latest' }}
     timeout-minutes: 30
     env:
+      TURBO_LEAN_COMMIT: a49cea4b3c47b8267bcbd844b5f96adfb36f6a70
       TURBO_LEAN_NO_DAEMON: "1"
       TURBO_LEAN_TELEMETRY: "off"
       LAKE_ARTIFACT_CACHE: "false"
@@ -32,7 +32,7 @@ jobs:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           IS_FORK: ${{ github.event.repository.fork }}
         run: |
-          if [ "$IS_FORK" = "false" ] && { [ "$EVENT_NAME" = "push" ] || [ "$EVENT_NAME" = "workflow_dispatch" ]; } && [ "$REF" = "refs/heads/${DEFAULT_BRANCH}" ]; then
+          if [ "$IS_FORK" = "false" ] && [ "$EVENT_NAME" = "push" ] && [ "$REF" = "refs/heads/${DEFAULT_BRANCH}" ]; then
             echo "trusted_cache_write=true" >> "$GITHUB_OUTPUT"
           else
             echo "trusted_cache_write=false" >> "$GITHUB_OUTPUT"
@@ -89,14 +89,73 @@ jobs:
           restore-keys: |
             cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain') }}-
 
-      - name: Install & cache turbo-lean
-        uses: Th0rgal/turbo-lean@a49cea4b3c47b8267bcbd844b5f96adfb36f6a70
+      - name: Provision bubblewrap sandbox (untrusted PR builds)
+        if: ${{ steps.cache-trust.outputs.trusted_cache_write != 'true' }}
+        run: |
+          set -euo pipefail
+          SUDO=""
+          [ "$(id -u)" -ne 0 ] && SUDO="sudo"
+          if ! command -v bwrap >/dev/null 2>&1; then
+            $SUDO apt-get update
+            $SUDO apt-get install -y --no-install-recommends bubblewrap
+          fi
+          if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            $SUDO sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          bwrap --unshare-all --new-session --die-with-parent --clearenv --setenv PATH /usr/bin:/bin --dev /dev --proc /proc --tmpfs /tmp --ro-bind /usr /usr --ro-bind /bin /bin --ro-bind /lib /lib --ro-bind-try /lib64 /lib64 --ro-bind /etc /etc true
+
+      - name: Restore cached turbo-lean CLI binary (read-only)
+        id: cache-turbo-bin
+        uses: actions/cache/restore@v4
         with:
-          project-dir: "."
-          command: cache-only
-          cache-key-prefix: "turbo-lean-tlpack"
+          path: ~/.cache/turbo-lean-action-bin
+          key: turbo-lean-bin-${{ runner.os }}-${{ runner.arch }}-${{ env.TURBO_LEAN_COMMIT }}
+
+      - name: Install pinned turbo-lean CLI binary
+        run: |
+          set -euo pipefail
+          BIN_DIR="$HOME/.cache/turbo-lean-action-bin"
+          mkdir -p "$BIN_DIR"
+          if [ ! -x "$BIN_DIR/turbo-lean" ] || [ "$(cat "$BIN_DIR/.commit" 2>/dev/null || true)" != "$TURBO_LEAN_COMMIT" ]; then
+            SRC_DIR="${RUNNER_TEMP}/turbo-lean-src"
+            rm -rf "$SRC_DIR"
+            git init -q "$SRC_DIR"
+            git -C "$SRC_DIR" fetch --depth 1 https://github.com/Th0rgal/turbo-lean.git "$TURBO_LEAN_COMMIT"
+            git -C "$SRC_DIR" checkout -q FETCH_HEAD
+            cargo build --release --manifest-path "$SRC_DIR/Cargo.toml"
+            cp "$SRC_DIR/target/release/turbo-lean" "$BIN_DIR/turbo-lean"
+            echo "$TURBO_LEAN_COMMIT" > "$BIN_DIR/.commit"
+          fi
+          echo "$BIN_DIR" >> "$GITHUB_PATH"
+          "$BIN_DIR/turbo-lean" --version
+
+      - name: Restore portable turbo-lean CAS bundle (.tlpack, read-only)
+        id: cache-tlpack
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/.turbo-pack
+          key: turbo-lean-tlpack-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain') }}-${{ hashFiles('lakefile.lean', 'lake-manifest.json', 'turbo-lean.toml', 'LeanSys.lean', 'LeanSys/**/*.lean') }}
+          restore-keys: |
+            turbo-lean-tlpack-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain') }}-${{ hashFiles('lakefile.lean', 'lake-manifest.json', 'turbo-lean.toml') }}-
+            turbo-lean-tlpack-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain') }}-
+
+      - name: Import restored .tlpack CAS bundle
+        env:
+          TRUSTED_CACHE_WRITE: ${{ steps.cache-trust.outputs.trusted_cache_write }}
+        run: |
+          set -euo pipefail
+          PACK="${RUNNER_TEMP}/.turbo-pack/cache.tlpack"
+          if [ -f "$PACK" ]; then
+            if [ "$TRUSTED_CACHE_WRITE" = "true" ]; then
+              turbo-lean --json import "$PACK" --allow-unattested-trusted
+            else
+              turbo-lean --json import "$PACK" --trust-domain untrusted
+            fi
+          fi
 
       - name: Run Lean 4 CI verification gates (turbo-lean build, self-test, bench, spec audit, TCB & shim hygiene)
+        env:
+          TURBO_LEAN_TRUST_DOMAIN: ${{ steps.cache-trust.outputs.trusted_cache_write == 'true' && 'trusted' || 'untrusted' }}
         run: |
           export PATH="$HOME/.elan/bin:$PATH"
           mkdir -p "$TURBO_LEAN_HOME"
@@ -111,12 +170,29 @@ jobs:
           export PATH="$HOME/.elan/bin:$PATH"
           cargo test -- --nocapture
 
-      - name: Prune turbo-lean CAS before cache save
+      - name: Prune turbo-lean CAS & export post-verify .tlpack bundle (default-branch push only)
         if: ${{ success() && steps.cache-trust.outputs.trusted_cache_write == 'true' }}
         run: |
+          set -euo pipefail
           if command -v turbo-lean >/dev/null 2>&1 && [ -d "$TURBO_LEAN_HOME" ]; then
             turbo-lean --json gc --max-reclaimable-bytes 2147483648 || true
+            mkdir -p "${RUNNER_TEMP}/.turbo-pack"
+            turbo-lean --json export -o "${RUNNER_TEMP}/.turbo-pack/cache.tlpack"
           fi
+
+      - name: Save cached turbo-lean CLI binary (default-branch push only)
+        if: ${{ success() && steps.cache-trust.outputs.trusted_cache_write == 'true' && steps.cache-turbo-bin.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/turbo-lean-action-bin
+          key: turbo-lean-bin-${{ runner.os }}-${{ runner.arch }}-${{ env.TURBO_LEAN_COMMIT }}
+
+      - name: Save portable turbo-lean CAS bundle (.tlpack, default-branch push only)
+        if: ${{ success() && steps.cache-trust.outputs.trusted_cache_write == 'true' && steps.cache-tlpack.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/.turbo-pack
+          key: turbo-lean-tlpack-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain') }}-${{ hashFiles('lakefile.lean', 'lake-manifest.json', 'turbo-lean.toml', 'LeanSys.lean', 'LeanSys/**/*.lean') }}
 
       - name: Save elan & Lean build artifacts cache
         if: ${{ success() && steps.cache-trust.outputs.trusted_cache_write == 'true' && steps.cache-lean.outputs.cache-hit != 'true' }}
