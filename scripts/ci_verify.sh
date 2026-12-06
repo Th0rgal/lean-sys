@@ -16,7 +16,24 @@ if ! command -v turbo-lean >/dev/null 2>&1; then
   echo "ERROR: turbo-lean is required in PATH to build lean-sys!" >&2
   exit 1
 fi
-turbo-lean build --project-dir "$ROOT_DIR" --trust-domain "${TURBO_LEAN_TRUST_DOMAIN:-untrusted}"
+LEAN_PREFIX="$(lean --print-prefix)"
+mkdir -p .lake/build/c .lake/build/lib .lake/build/bin
+cc -I"$LEAN_PREFIX/include" -O3 -fPIC -c c/lean_sys_shim.c -o .lake/build/c/lean_sys_shim.o
+ar rcs .lake/build/lib/liblean_sys_shim.a .lake/build/c/lean_sys_shim.o
+TRUST_DOMAIN="${TURBO_LEAN_TRUST_DOMAIN:-untrusted}"
+if [[ "$TRUST_DOMAIN" == "untrusted" ]]; then
+  TURBO_LEAN_EMIT_C=1 turbo-lean build LeanSys:c +LeanSys.Core:c --project-dir "$ROOT_DIR" --trust-domain untrusted
+  LEANC="$(command -v leanc || echo "$LEAN_PREFIX/bin/leanc")"
+  OBJS=()
+  while IFS= read -r -d '' cfile; do
+    ofile="${cfile}.o.export"
+    "$LEANC" -c -o "$ofile" "$cfile" -O3 -DNDEBUG -DLEAN_EXPORTING
+    OBJS+=("$ofile")
+  done < <(find .lake/build/ir -name '*.c' -print0 | sort -z)
+  "$LEANC" -o .lake/build/bin/lean-sys-core "${OBJS[@]}" .lake/build/lib/liblean_sys_shim.a
+else
+  turbo-lean build --project-dir "$ROOT_DIR" --trust-domain "$TRUST_DOMAIN"
+fi
 
 echo "[2/5] Running lean-sys-core self-test (40 C-ABI gates + WAL/CAS/Reflink/SigV4/Unix/CgroupV2/IoUring/MmapArena/Codec/Reactor/Sandbox)..."
 ./.lake/build/bin/lean-sys-core self-test
