@@ -5,48 +5,66 @@ on:
     branches:
       - main
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
   lean-and-rust:
-    name: Lean 4.35.0 + C-ABI + Rust Crate Suite
-    runs-on: ubuntu-latest
+    name: Lean 4.36.0 + C-ABI + Rust Crate Suite
+    runs-on: ${{ vars.LEAN_SYS_LEAN_RUNNERS == 'true' && github.repository == 'Th0rgal/lean-sys' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-4vcpu-ubuntu-2604' || 'ubuntu-latest' }}
     timeout-minutes: 30
     env:
       TURBO_LEAN_NO_DAEMON: "1"
       TURBO_LEAN_TELEMETRY: "off"
+      LAKE_ARTIFACT_CACHE: "false"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Determine cache write trust
+        id: cache-trust
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          IS_FORK: ${{ github.event.repository.fork }}
+        run: |
+          if [ "$IS_FORK" = "false" ] && { [ "$EVENT_NAME" = "push" ] || [ "$EVENT_NAME" = "workflow_dispatch" ]; } && [ "$REF" = "refs/heads/${DEFAULT_BRANCH}" ]; then
+            echo "trusted_cache_write=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "trusted_cache_write=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Configure TURBO_LEAN_HOME
         run: |
           mkdir -p "${{ runner.temp }}/turbo-lean-home"
           echo "TURBO_LEAN_HOME=${{ runner.temp }}/turbo-lean-home" >> "$GITHUB_ENV"
 
-      - name: Cache elan & Lean build artifacts
-        uses: actions/cache@v4
+      - name: Restore elan & Lean build artifacts cache
+        id: cache-lean
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.elan
             .lake/build
-          key: lean-${{ runner.os }}-${{ hashFiles('lean-toolchain', 'lakefile.lean', 'LeanSys.lean', 'LeanSys/**/*.lean', 'c/lean_sys_shim.c') }}
+          key: lean-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain') }}-${{ hashFiles('lakefile.lean', 'LeanSys.lean', 'LeanSys/**/*.lean', 'c/lean_sys_shim.c') }}
           restore-keys: |
-            lean-${{ runner.os }}-${{ hashFiles('lean-toolchain') }}-
+            lean-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain') }}-
 
-      - name: Cache turbo-lean CAS (TURBO_LEAN_HOME)
-        uses: actions/cache@v4
+      - name: Restore turbo-lean CAS cache (TURBO_LEAN_HOME)
+        id: cache-cas
+        uses: actions/cache/restore@v4
         with:
           path: ${{ env.TURBO_LEAN_HOME }}
-          key: turbo-lean-home-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain', 'lakefile.lean', 'lake-manifest.json', 'turbo-lean.toml', 'LeanSys.lean', 'LeanSys/**/*.lean', 'c/lean_sys_shim.c') }}
+          key: turbo-lean-home-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain') }}-${{ hashFiles('lakefile.lean', 'lake-manifest.json', 'turbo-lean.toml', 'LeanSys.lean', 'LeanSys/**/*.lean', 'c/lean_sys_shim.c') }}
           restore-keys: |
-            turbo-lean-home-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain', 'lakefile.lean', 'lake-manifest.json', 'turbo-lean.toml') }}-
+            turbo-lean-home-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain') }}-${{ hashFiles('lakefile.lean', 'lake-manifest.json', 'turbo-lean.toml') }}-
             turbo-lean-home-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain') }}-
-            turbo-lean-home-${{ runner.os }}-${{ runner.arch }}-
 
-      - name: Install elan and Lean 4.35.0 toolchain
+      - name: Install elan and Lean 4.36.0 toolchain
         run: |
           if [ ! -x "$HOME/.elan/bin/lake" ]; then
             curl https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -sSf | sh -s -- -y --default-toolchain none
@@ -58,20 +76,21 @@ jobs:
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Cache Cargo registry and target
-        uses: actions/cache@v4
+      - name: Restore Cargo registry and target cache
+        id: cache-cargo
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.toml', 'build.rs', 'src/**/*.rs', 'c/lean_sys_shim.c') }}
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain') }}-${{ hashFiles('Cargo.toml', 'build.rs', 'src/**/*.rs', 'c/lean_sys_shim.c') }}
           restore-keys: |
-            cargo-${{ runner.os }}-
+            cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain') }}-
 
       - name: Install & cache turbo-lean
-        uses: Th0rgal/turbo-lean@c5c84b1d02b1c42ef6dfbe9f088f9a1705df1388
+        uses: Th0rgal/turbo-lean@3b2062961ed605187967b8686c3cf6da6fc3285c
         with:
           project-dir: "."
           command: cache-only
@@ -85,16 +104,43 @@ jobs:
           ulimit -n 131072 || ulimit -n "$(ulimit -Hn)"
           ./scripts/ci_verify.sh
 
-      - name: Prune turbo-lean CAS before cache save
-        if: always()
-        run: |
-          if command -v turbo-lean >/dev/null 2>&1 && [ -d "$TURBO_LEAN_HOME" ]; then
-            turbo-lean --json gc --max-reclaimable-bytes 2147483648 || true
-          fi
-
       - name: Run Rust build, warnings check, and C-ABI integration tests
         env:
           RUSTFLAGS: "-D warnings"
         run: |
           export PATH="$HOME/.elan/bin:$PATH"
           cargo test -- --nocapture
+
+      - name: Prune turbo-lean CAS before cache save
+        if: ${{ success() && steps.cache-trust.outputs.trusted_cache_write == 'true' }}
+        run: |
+          if command -v turbo-lean >/dev/null 2>&1 && [ -d "$TURBO_LEAN_HOME" ]; then
+            turbo-lean --json gc --max-reclaimable-bytes 2147483648 || true
+          fi
+
+      - name: Save elan & Lean build artifacts cache
+        if: ${{ success() && steps.cache-trust.outputs.trusted_cache_write == 'true' && steps.cache-lean.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.elan
+            .lake/build
+          key: lean-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain') }}-${{ hashFiles('lakefile.lean', 'LeanSys.lean', 'LeanSys/**/*.lean', 'c/lean_sys_shim.c') }}
+
+      - name: Save turbo-lean CAS cache (TURBO_LEAN_HOME)
+        if: ${{ success() && steps.cache-trust.outputs.trusted_cache_write == 'true' && steps.cache-cas.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.TURBO_LEAN_HOME }}
+          key: turbo-lean-home-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain') }}-${{ hashFiles('lakefile.lean', 'lake-manifest.json', 'turbo-lean.toml', 'LeanSys.lean', 'LeanSys/**/*.lean', 'c/lean_sys_shim.c') }}
+
+      - name: Save Cargo registry and target cache
+        if: ${{ success() && steps.cache-trust.outputs.trusted_cache_write == 'true' && steps.cache-cargo.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain') }}-${{ hashFiles('Cargo.toml', 'build.rs', 'src/**/*.rs', 'c/lean_sys_shim.c') }}

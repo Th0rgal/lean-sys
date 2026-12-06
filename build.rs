@@ -166,7 +166,7 @@ fn build_lean_sys_cabi(root: &Path, out_dir: &Path) {
     let lib_path = out_dir.join("liblean_sys_cabi.a");
 
     let lean_bin = find_elan_tool("lean").unwrap_or_else(|| {
-        panic!("lean not found; set LEANSYS_LEAN or install elan (leanprover/lean4:v4.35.0)")
+        panic!("lean not found; set LEANSYS_LEAN or install elan (leanprover/lean4:v4.36.0)")
     });
 
     for (src, olean) in [

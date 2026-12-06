@@ -1,6 +1,6 @@
 # `lean-sys` — Verified Systems, Storage & Wire Runtime for Lean 4
 
-`Th0rgal/lean-sys` is a standalone, `libleanrt.a`-only systems runtime for **Lean 4** (`leanprover/lean4:v4.35.0`) with **zero `import Lean`**, **zero `sorryAx`**, **<!-- inventory:leansys_total_tight -->70<!-- /inventory:leansys_total_tight --> audited non-vacuous formal specifications** (`LeanSys/Spec.lean` + `LeanSys/Hash.lean` + `LeanSys/Gate.lean` + `LeanSys/Contracts/MetaGate.lean` + `LeanSys/Contracts/SpeculativeGate.lean`), **<!-- inventory:leansys_cabi -->48<!-- /inventory:leansys_cabi --> unboxed C-ABI safety gates**, and a **<!-- inventory:leansys_shim_loc -->65<!-- /inventory:leansys_shim_loc -->-line leaf POSIX C shim** (`c/lean_sys_shim.c`).
+`Th0rgal/lean-sys` is a standalone, `libleanrt.a`-only systems runtime for **Lean 4** (`leanprover/lean4:v4.36.0`) with **zero `import Lean`**, **zero `sorryAx`**, **<!-- inventory:leansys_total_tight -->70<!-- /inventory:leansys_total_tight --> audited non-vacuous formal specifications** (`LeanSys/Spec.lean` + `LeanSys/Hash.lean` + `LeanSys/Gate.lean` + `LeanSys/Contracts/MetaGate.lean` + `LeanSys/Contracts/SpeculativeGate.lean`), **<!-- inventory:leansys_cabi -->48<!-- /inventory:leansys_cabi --> unboxed C-ABI safety gates**, and a **<!-- inventory:leansys_shim_loc -->65<!-- /inventory:leansys_shim_loc -->-line leaf POSIX C shim** (`c/lean_sys_shim.c`).
 
 It provides crash-atomic storage (`LeanSys.Store`, `LeanSys.Lsm`, `LeanSys.Table`), shared-memory IPC (`LeanSys.Mmap`), zero-copy JSON/JSONL & JSON-RPC 2.0 wire codecs (`LeanSys.Codec`, `LeanSys.JsonRpc`), 64-bit word-strided hashing (`LeanSys.Hash`), token authentication & sliding-window process logs (`LeanSys.Auth`, `LeanSys.ProcLog`), process-group quota sandboxing (`LeanSys.Sandbox`), and bounded HTTP/1.1 Keep-Alive transport (`LeanSys.Http`, `LeanSys.Reactor`) for native Lean 4 applications and [`Th0rgal/turbo-lean`](https://github.com/Th0rgal/turbo-lean) (including its `LeanNative` compiler) without linking `libsqlite3`, `libcurl`, or `libssl`.
 
@@ -25,3 +25,18 @@ It provides crash-atomic storage (`LeanSys.Store`, `LeanSys.Lsm`, `LeanSys.Table
 ./.lake/build/bin/lean-sys-core self-test
 ./.lake/build/bin/lean-sys-core bench
 ```
+
+## Ecosystem & Verified Lean 4 Stack
+
+`lean-sys` provides the verified storage, IPC, networking, sandboxing, and C-ABI gate substrate shared across the Lean 4 toolchain and native application stack:
+
+- **[`Th0rgal/turbo-lean`](https://github.com/Th0rgal/turbo-lean)** — Incremental Lean 4 build engine, warm Zygote verification workers, content-addressed artifact store, and `audit-spec` contract checker.
+- **[`Th0rgal/lean-native`](https://github.com/Th0rgal/lean-native)** — Formally verified native compiler lowering Lean 4 LCNF directly to C-ABI, SIMD, and GPU kernels.
+- **[`Th0rgal/lean-sys`](https://github.com/Th0rgal/lean-sys)** *(this repo)* — Standalone `libleanrt.a`-only systems runtime (WAL/CAS/LSM storage, shared-memory IPC, HTTP/1.1, JSON-RPC 2.0, Landlock sandboxing, and exported C-ABI gates).
+- **[`Th0rgal/lean-ui`](https://github.com/Th0rgal/lean-ui)** — GPU-accelerated native Lean 4 UI framework (Wayland, Vulkan 1.3 SDF pipeline, HarfBuzz/FreeType) with kernel-checked layout, damage, focus, and atlas specs.
+- **[`Th0rgal/orb`](https://github.com/Th0rgal/orb)** — Multi-agent orchestration platform, native desktop client, and verified mission runtime built on `lean-sys`, `lean-ui`, and `turbo-lean`.
+- **[`lfglabs-dev/verity`](https://github.com/lfglabs-dev/verity)** — Formally verified smart-contract compiler and proof infrastructure in Lean 4.
+- **[`Th0rgal/lean-ffmpeg`](https://github.com/Th0rgal/lean-ffmpeg)** — Verified Lean 4 media demuxing, decoding, and FFmpeg pipeline components.
+- **[`Th0rgal/lean-ledger-bitcoin`](https://github.com/Th0rgal/lean-ledger-bitcoin)** — Verified Bitcoin protocol and Ledger hardware-wallet logic in Lean 4.
+- **[`Th0rgal/leanvm-xmss-lean4`](https://github.com/Th0rgal/leanvm-xmss-lean4)** — Lean 4 formalization and native implementation of LeanVM / XMSS post-quantum signatures.
+- **[`Th0rgal/folio-photos`](https://github.com/Th0rgal/folio-photos)** — Native local-first photo library and viewer built on the verified Lean 4 stack.
