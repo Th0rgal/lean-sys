@@ -84,7 +84,6 @@ jobs:
         with:
           path: |
             ~/.elan
-            .lake/packages
             .lake/build
           key: lean-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain') }}-${{ hashFiles('lakefile.lean', 'LeanSys.lean', 'LeanSys/**/*.lean', 'c/lean_sys_shim.c') }}
           restore-keys: |
@@ -246,7 +245,6 @@ jobs:
         with:
           path: |
             ~/.elan
-            .lake/packages
             .lake/build
           key: lean-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain') }}-${{ hashFiles('lakefile.lean', 'LeanSys.lean', 'LeanSys/**/*.lean', 'c/lean_sys_shim.c') }}
 
@@ -294,7 +292,6 @@ jobs:
         with:
           path: |
             ~/.elan
-            .lake/packages
             .lake/build
           key: lean-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain') }}-${{ hashFiles('lakefile.lean', 'LeanSys.lean', 'LeanSys/**/*.lean', 'c/lean_sys_shim.c') }}
           restore-keys: |
