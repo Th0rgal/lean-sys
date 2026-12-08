@@ -193,7 +193,8 @@ jobs:
             git init -q "$SRC_DIR"
             git -C "$SRC_DIR" fetch --depth 1 https://github.com/Th0rgal/turbo-lean.git "$TURBO_LEAN_COMMIT"
             git -C "$SRC_DIR" checkout -q FETCH_HEAD
-            cargo build --release --manifest-path "$SRC_DIR/Cargo.toml"
+            (cd "$SRC_DIR/lean" && LEAN_NUM_THREADS=2 LEAN_STACK_SIZE_KB=65536 MIMALLOC_ARENA_RESERVE=64MiB lake build LeanSys)
+            CARGO_BUILD_JOBS=4 LEAN_NUM_THREADS=2 LEAN_STACK_SIZE_KB=65536 MIMALLOC_ARENA_RESERVE=64MiB cargo build --release --locked --manifest-path "$SRC_DIR/Cargo.toml" --bin turbo-lean
             cp "$SRC_DIR/target/release/turbo-lean" "$BIN_DIR/turbo-lean"
             echo "$TURBO_LEAN_COMMIT" > "$BIN_DIR/.commit"
           fi
@@ -386,7 +387,8 @@ jobs:
             git init -q "$SRC_DIR"
             git -C "$SRC_DIR" fetch --depth 1 https://github.com/Th0rgal/turbo-lean.git "$TURBO_LEAN_COMMIT"
             git -C "$SRC_DIR" checkout -q FETCH_HEAD
-            cargo build --release --manifest-path "$SRC_DIR/Cargo.toml"
+            (cd "$SRC_DIR/lean" && LEAN_NUM_THREADS=2 LEAN_STACK_SIZE_KB=65536 MIMALLOC_ARENA_RESERVE=64MiB lake build LeanSys)
+            CARGO_BUILD_JOBS=4 LEAN_NUM_THREADS=2 LEAN_STACK_SIZE_KB=65536 MIMALLOC_ARENA_RESERVE=64MiB cargo build --release --locked --manifest-path "$SRC_DIR/Cargo.toml" --bin turbo-lean
             cp "$SRC_DIR/target/release/turbo-lean" "$BIN_DIR/turbo-lean"
             echo "$TURBO_LEAN_COMMIT" > "$BIN_DIR/.commit"
           fi
