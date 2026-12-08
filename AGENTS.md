@@ -40,8 +40,8 @@ Wire / Disk I/O ──► Stage 0: Unboxed C-ABI Bounds & Auth Gate (`LeanSys/Sp
 5. **Mathlib4 Algebraic Proof Style**:
    Proofs in `LeanSys/Spec.lean` must use concise algebraic idioms (`split <;> simp_all`, `simpa`, `omega`, induction with single-line branches). Verbose `cases <;> cases` trees are forbidden.
 
-6. **LOC & Trust-Surface Ratchet ($\Delta\text{LOC}_{\text{C}} \le 0$)**:
-   Every feature addition or optimization must preserve or shrink the C shim footprint (`<!-- inventory:leansys_shim_loc -->65<!-- /inventory:leansys_shim_loc --> LOC ≤ 220 LOC`) and generalize Layer I combinators in `LeanSys/Spec.lean` rather than accreting ad-hoc parsers or unsafe FFI glue.
+6. **C Shim Ceiling (`c/lean_sys_shim.c` ≤ 220 LOC / ≤ 220 semicolons)**:
+   The C shim must stay within its hard ceiling of **≤ 220 LOC / ≤ 220 semicolons** (currently `<!-- inventory:leansys_shim_loc -->65<!-- /inventory:leansys_shim_loc --> LOC`), and every feature addition or optimization must preserve or shrink that footprint rather than consume headroom. Generalize Layer I combinators in `LeanSys/Spec.lean` rather than accreting ad-hoc parsers or unsafe FFI glue.
 
 7. **Doc & Context Ratchet (`--sync-docs`)**:
    Any commit that changes theorems, tight specs, or C-ABI exports must keep `README.md` and `AGENTS.md` aligned with the verified inventory (<!-- inventory:leansys_summary -->70/70 tight specs (66 in Spec.lean + 2 in Hash.lean + 2 in Gate.lean, 48 C-ABI exports, c/lean_sys_shim.c=65 LOC, 0 sorryAx)<!-- /inventory:leansys_summary -->). `./scripts/ci_verify.sh --sync-docs` enforces that check.
