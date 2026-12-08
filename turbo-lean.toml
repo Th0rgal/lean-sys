@@ -20,3 +20,27 @@ allow = [
 allow = [
   "LeanSys.Posix.BorrowedSlice.unsafeFromRawParts?",
 ]
+
+[cache]
+auto_pull = true
+repo = "Th0rgal/lean-sys"
+tag = "turbo-lean-cache"
+
+[verify]
+max_mechanical_net_loc = 400
+max_mechanical_files = 12
+protected_paths = [
+  ".github/**",
+  "CODEOWNERS",
+  ".github/CODEOWNERS",
+  "turbo-lean.toml",
+  "lakefile.lean",
+  "lean-toolchain",
+  "lake-manifest.json",
+  "LeanSys/Spec.lean",
+  "LeanSys/Gate.lean",
+  "LeanSys/Hash.lean",
+  "LeanSys/Contracts/**",
+  "c/**",
+  "scripts/**",
+]
