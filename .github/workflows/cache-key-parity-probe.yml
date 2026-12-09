@@ -72,7 +72,7 @@ jobs:
           mkdir -p "$TURBO_LEAN_HOME" .lake/build/c .lake/build/lib
           cc -I"$(lean --print-prefix)/include" -O3 -fPIC -c c/lean_sys_shim.c -o .lake/build/c/lean_sys_shim.o
           ar rcs .lake/build/lib/liblean_sys_shim.a .lake/build/c/lean_sys_shim.o
-          turbo-lean build --project-dir . --trust-domain trusted
+          TURBO_LEAN_EMIT_C=1 turbo-lean build --project-dir . --trust-domain trusted
           CACHE_PRODUCER="$RUNNER_TEMP/bin/turbo-lean" CACHE_PROJECT=. \
             CACHE_TARGETS=$'LeanSys\nlean-sys-core' CACHE_STAGE="$RUNNER_TEMP/stage" \
             python3 "$RUNNER_TEMP/stage-action/.github/actions/stage-cache-cones/stage.py"
