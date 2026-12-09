@@ -269,8 +269,8 @@ jobs:
           export PATH="$HOME/.elan/bin:$PATH"
           cargo test -- --nocapture
 
-      - name: Stage verified project cache for publication
-        if: ${{ steps.docs.outputs.skip != 'true' && success() && steps.cache-trust.outputs.trusted_cache_write == 'true' }}
+      - name: Verify the project cache scope and prepare publication artifacts
+        if: steps.docs.outputs.skip != 'true'
         env:
           CACHE_CLIENT: ${{ steps.transport.outputs.binary }}
         run: |
