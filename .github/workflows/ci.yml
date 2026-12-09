@@ -206,7 +206,7 @@ jobs:
       - name: Install pinned cache transport
         if: steps.docs.outputs.skip != 'true'
         id: transport
-        uses: Th0rgal/turbo-lean/.github/actions/install-cache-client@b058245639dd8546e6a8cae2a40fa85fe1e6e05a
+        uses: Th0rgal/turbo-lean/.github/actions/install-cache-client@8b9ba3006cd2c6ebc7571bc4274d254ee0d52362
 
       - name: Restore per-module Lean cache (read-only)
         if: ${{ steps.docs.outputs.skip != 'true' }}
