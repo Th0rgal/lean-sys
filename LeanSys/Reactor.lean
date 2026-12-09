@@ -517,9 +517,12 @@ theorem TimerWheel.insert_lookup (w : TimerWheel) (fd : Nat) (d : UInt64) :
     { fd := fd, deadline := d } ∈ (w.insert fd d).entries := by
   simp [TimerWheel.insert]
 
-/-- **Frozen target obligation (Wave 2a):** every pending entry of `fd` is gone after `cancel fd`. -/
+set_option linter.unusedVariables false in
+/-- **Frozen target obligation (Wave 2a):** every pending entry of `fd` is gone after `cancel fd`.
+    The frozen binder name `h` is mandated by ROADMAP_V2 §4.2; it is unused because the proof
+    proceeds by contradiction from membership in the cancelled array. -/
 theorem TimerWheel.cancel_removes (w : TimerWheel) (fd : Nat) (d : UInt64)
-    (_h : { fd := fd, deadline := d } ∈ w.entries) :
+    (h : { fd := fd, deadline := d } ∈ w.entries) :
     { fd := fd, deadline := d } ∉ (w.cancel fd).entries := by
   intro hc
   simp [TimerWheel.cancel] at hc
@@ -611,9 +614,12 @@ theorem eventDeliverable_requires_owned (m : ReactorModel) (loopId fd : Nat)
   simp at h
   simpa using h.1.2
 
-/-- **Frozen target obligation (Wave 2a):** registering an in-bounds owned `fd` adds it to `registered`. -/
+set_option linter.unusedVariables false in
+/-- **Frozen target obligation (Wave 2a):** registering an in-bounds owned `fd` adds it to `registered`.
+    The frozen binder name `h` is mandated by ROADMAP_V2 §4.2; registration is unconditional on
+    ownership, so only `hfd` is needed. -/
 theorem register_sound (m : ReactorModel) (loopId fd : Nat)
-    (hfd : fd < m.maxFds) (_h : m.owns loopId fd) :
+    (hfd : fd < m.maxFds) (h : m.owns loopId fd) :
     fd ∈ (m.register fd).registered := by
   simp [ReactorModel.register, hfd]
 
