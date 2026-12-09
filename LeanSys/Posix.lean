@@ -332,6 +332,29 @@ def toStringLossy (src : ByteSource) : String :=
 
 end ByteSource
 
+/-! ## Multi-span wire source (`ByteSource` spans borrow, `.bytes` owns only framing) -/
+
+/-- One span of a gather-write. `.slice` aliases a `ByteSlice` window; `.bytes` owns a short header. -/
+inductive WireSpan where
+  | bytes (ba : ByteArray)
+  | slice (s : ByteSlice)
+  deriving Inhabited
+
+namespace WireSpan
+
+def toByteArray : WireSpan → ByteArray
+  | .bytes ba => ba
+  | .slice s => s.toByteArray
+
+def isSlice : WireSpan → Bool
+  | .slice _ => true
+  | .bytes _ => false
+
+end WireSpan
+
+def flattenSpans (spans : Array WireSpan) : ByteArray :=
+  spans.foldl (fun acc sp => acc ++ sp.toByteArray) ByteArray.empty
+
 /-! ## Typed Resource Descriptors & Bracketed Lifecycle Combinators -/
 
 /-- Linear file descriptor wrapper (`fd : UInt32`). -/

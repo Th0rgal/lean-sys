@@ -847,6 +847,144 @@ def selfTestWave1Features (testDir : String) : IO UInt32 := do
     IO.eprintln "[lean-sys-core] FAIL: Sans-I/O HTTP/3 QPACK or stream-role/reserved-frame check failed"
     return 1
 
+  -- Wave 1 borrowed surfaces: chunk/JSON-RPC/ring/store views, lazy SST hit/miss,
+  -- duplicate, unsorted, and truncated directory rejection.
+  let chunkSrc := ByteSlice.ofString "wave1"
+  let chunkSpans := LeanSys.Http.encodeHttpChunkSource chunkSrc
+  if chunkSpans.size != 3 || !(chunkSpans[1]!.isSlice) ||
+     LeanSys.Posix.flattenSpans chunkSpans != LeanSys.Http.encodeHttpChunk chunkSrc then
+    IO.eprintln "[lean-sys-core] FAIL: encodeHttpChunkSource observable mismatch"
+    return 1
+  let chWire := encodeHttpChunk (ByteSlice.ofString "aa") ++
+                encodeHttpChunk (ByteSlice.ofString "bbb") ++
+                "0\r\n\r\n".toUTF8
+  match LeanSys.Http.decodeChunkedBodySources? chWire with
+  | some spans =>
+    let sliceCount := spans.foldl (fun n s => n + if s.len > 0 then 1 else 0) 0
+    let joined := spans.foldl (fun acc s => acc ++ s.toByteArray) ByteArray.empty
+    if sliceCount < 2 || joined != "aabbb".toUTF8 then
+      IO.eprintln "[lean-sys-core] FAIL: decodeChunkedBodySources? span count"
+      return 1
+  | none =>
+    IO.eprintln "[lean-sys-core] FAIL: decodeChunkedBodySources?"
+    return 1
+  let resp : HttpResponse := { status := 200, contentType := "text/plain", body := ByteArray.empty }
+  let wireSpans := LeanSys.Http.toWireBytesSource resp chunkSrc
+  if wireSpans.size != 2 || !(wireSpans[1]!.isSlice) ||
+     LeanSys.Posix.flattenSpans wireSpans !=
+       HttpResponse.toWireBytes { resp with body := chunkSrc.toByteArray } then
+    IO.eprintln "[lean-sys-core] FAIL: toWireBytesSource"
+    return 1
+  let rpcBody := ByteSlice.ofString "1"
+  let okSpans := LeanSys.Codec.formatSuccessSource (some "1") rpcBody
+  let errSpans := LeanSys.Codec.formatErrorSource (some "1") (-32601) rpcBody
+  let borrowed : LeanSys.Codec.BorrowedRpcResponse := { idRaw? := some "1", body := rpcBody }
+  let shippedErr := (LeanSys.JsonRpc.formatError (some "1") (-32601) "1").toUTF8
+  if borrowed.body.len != rpcBody.len ||
+     okSpans.size != 3 || !(okSpans[1]!.isSlice) ||
+     errSpans.size != 3 || !(errSpans[1]!.isSlice) ||
+     LeanSys.Posix.flattenSpans okSpans != (LeanSys.JsonRpc.formatSuccess (some "1") "1").toUTF8 ||
+     LeanSys.Posix.flattenSpans errSpans != shippedErr ||
+     LeanSys.Posix.flattenSpans errSpans !=
+       "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32601,\"message\":\"1\"}}".toUTF8 then
+    IO.eprintln "[lean-sys-core] FAIL: borrowed JSON-RPC response mismatch"
+    return 1
+  let ringPath := s!"{testDir}/wave1.ring"
+  let .ok ring ← ShmRing.init ringPath 4096
+    | do IO.eprintln "[lean-sys-core] FAIL: ShmRing.init wave1"; return 1
+  let .ok _ ← ShmRing.push ring (ByteSlice.ofString "borrowed")
+    | do IO.eprintln "[lean-sys-core] FAIL: ShmRing.push wave1"; return 1
+  let .ok (some poppedSlice) ← LeanSys.Mmap.ShmRing.withPopSlice ring fun sl => pure sl.toByteArray
+    | do IO.eprintln "[lean-sys-core] FAIL: ShmRing.withPopSlice"; return 1
+  if poppedSlice != "borrowed".toUTF8 then
+    IO.eprintln "[lean-sys-core] FAIL: withPopSlice payload mismatch"
+    return 1
+  -- Wrap regression (64-byte ring): after two 16-byte frames are drained the tail sits at
+  -- cursor 40, so a 40-byte message is written as [40,64) ++ [0,20) and its payload read
+  -- straddles the arena end. `withPopSlice` must return it exactly once and then `none`;
+  -- it must never report an empty ring while a frame is unread.
+  let wrapPath := s!"{testDir}/wave1-wrap.ring"
+  let .ok wrapRing ← ShmRing.init wrapPath 64
+    | do IO.eprintln "[lean-sys-core] FAIL: ShmRing.init wrap"; return 1
+  let .ok _ ← ShmRing.push wrapRing (ByteSlice.ofString "0123456789abcdef")
+    | do IO.eprintln "[lean-sys-core] FAIL: ShmRing.push wrap 1"; return 1
+  let .ok _ ← ShmRing.push wrapRing (ByteSlice.ofString "fedcba9876543210")
+    | do IO.eprintln "[lean-sys-core] FAIL: ShmRing.push wrap 2"; return 1
+  let .ok (some wrapA) ← LeanSys.Mmap.ShmRing.withPopSlice wrapRing fun sl => pure sl.toByteArray
+    | do IO.eprintln "[lean-sys-core] FAIL: withPopSlice wrap drain 1"; return 1
+  let .ok (some wrapB) ← LeanSys.Mmap.ShmRing.withPopSlice wrapRing fun sl => pure sl.toByteArray
+    | do IO.eprintln "[lean-sys-core] FAIL: withPopSlice wrap drain 2"; return 1
+  let .ok _ ← ShmRing.push wrapRing
+      (ByteSlice.ofString "0123456789012345678901234567890123456789")
+    | do IO.eprintln "[lean-sys-core] FAIL: ShmRing.push wrap 3"; return 1
+  let .ok (some wrappedPop) ← LeanSys.Mmap.ShmRing.withPopSlice wrapRing fun sl => pure sl.toByteArray
+    | do IO.eprintln "[lean-sys-core] FAIL: withPopSlice lost a wrapped frame"; return 1
+  let .ok afterWrap ← LeanSys.Mmap.ShmRing.withPopSlice wrapRing fun sl => pure sl.toByteArray
+    | do IO.eprintln "[lean-sys-core] FAIL: withPopSlice wrap drain 3"; return 1
+  let .ok (_, wrapHead, wrapTail) ← ShmRing.readHeader wrapRing
+    | do IO.eprintln "[lean-sys-core] FAIL: ShmRing.readHeader wrap"; return 1
+  if wrapA != "0123456789abcdef".toUTF8 || wrapB != "fedcba9876543210".toUTF8 ||
+     wrappedPop != "0123456789012345678901234567890123456789".toUTF8 ||
+     afterWrap.isSome || wrapHead != wrapTail then
+    IO.eprintln "[lean-sys-core] FAIL: ShmRing.withPopSlice wrap regression"
+    return 1
+  let .ok storeH ← openStore s!"{testDir}/wave1-kv"
+    | do IO.eprintln "[lean-sys-core] FAIL: openStore wave1-kv"; return 1
+  let .ok storeH ← put storeH "zk" (ByteSlice.ofString "slice") false
+    | do IO.eprintln "[lean-sys-core] FAIL: put wave1-kv"; return 1
+  match Store.getSlice? storeH "zk", Store.get? storeH "zk" with
+  | some sl, some owned =>
+    if sl.toByteArray != owned then
+      IO.eprintln "[lean-sys-core] FAIL: Store.getSlice? mismatch"
+      return 1
+  | _, _ =>
+    IO.eprintln "[lean-sys-core] FAIL: Store.getSlice? miss"
+    return 1
+  let .ok sst ← SstTable.flushStore storeH s!"{testDir}/wave1.sst"
+    | do IO.eprintln "[lean-sys-core] FAIL: flushStore wave1"; return 1
+  let .ok lazyTbl ← SstTable.openSstLazy sst.path
+    | do IO.eprintln "[lean-sys-core] FAIL: openSstLazy wave1"; return 1
+  let .ok (some hit) ← SstTable.getLazyResult lazyTbl "zk"
+    | do IO.eprintln "[lean-sys-core] FAIL: lazy SST hit"; return 1
+  let .ok miss ← SstTable.getLazyResult lazyTbl "missing"
+    | do IO.eprintln "[lean-sys-core] FAIL: lazy SST miss status"; return 1
+  if hit != "slice".toUTF8 || miss.isSome || !lazyTbl.rawBuf.isEmpty then
+    IO.eprintln "[lean-sys-core] FAIL: lazy SST hit/miss"
+    return 1
+  let .ok opened ← SstTable.openSst sst.path
+    | do IO.eprintln "[lean-sys-core] FAIL: openSst wave1"; return 1
+  let keySlice := ByteSlice.ofString "zk"
+  match SstTable.bsearchDir opened.entries keySlice,
+        SstTable.getFromSource? opened.entries (ByteSource.ofByteArray opened.rawBuf) keySlice with
+  | some _, some src =>
+    if src.toByteArray != "slice".toUTF8 then
+      IO.eprintln "[lean-sys-core] FAIL: getFromSource? bytes"
+      return 1
+  | _, _ =>
+    IO.eprintln "[lean-sys-core] FAIL: bsearchDir / getFromSource?"
+    return 1
+  let walSrc := ByteSource.ofByteArray (Store.encodeFrame ByteArray.empty "zk".toUTF8 (ByteSlice.ofString "slice"))
+  match Store.decodeWalFrameSlicesAt walSrc 0 with
+  | some (k, sl, _) =>
+    if k != "zk" || sl.toByteArray != "slice".toUTF8 then
+      IO.eprintln "[lean-sys-core] FAIL: decodeWalFrameSlicesAt"
+      return 1
+  | none =>
+    IO.eprintln "[lean-sys-core] FAIL: decodeWalFrameSlicesAt miss"
+    return 1
+  let unsorted := ByteArray.mk #[
+    1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 98,
+    1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 97]
+  let duplicate := ByteArray.mk #[
+    1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 97,
+    1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 97]
+  let truncated := ByteArray.mk #[1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]
+  if (SstTable.parseSstDirectory? unsorted 0 2).isSome ||
+     (SstTable.parseSstDirectory? duplicate 0 2).isSome ||
+     (SstTable.parseSstDirectory? truncated 0 1).isSome then
+    IO.eprintln "[lean-sys-core] FAIL: SST directory accepted unsorted, duplicate, or truncated keys"
+    return 1
+
   return 0
 
 def selfTestHttpHardening : IO UInt32 := do
@@ -1614,8 +1752,66 @@ def runBench (iters : Nat := 2000) : IO UInt32 := do
   let sstNs := Nat.max 1 (tSst1 - tSst0)
   let sstOpsPerSec := (iters * 1000000000) / sstNs
 
+  -- 4. SST path ablation (ROADMAP §3.4): 500 keys, 6 repetitions, min/max µs per step.
+  -- `origin/main` has no `openSstLazy` / `getFromSource?` / `getSlice?`, so those three steps
+  -- are one-sided by construction and report `--` on the baseline row.
+  let abDir := s!"{benchDir}/ablation"
+  IO.FS.createDirAll abDir
+  let .ok abStore ← openStore abDir | return 1
+  let .ok abStore ← putBatch abStore batchEntries false | return 1
+  let mut flushLo : Nat := 0
+  let mut flushHi : Nat := 0
+  let mut openLo : Nat := 0
+  let mut openHi : Nat := 0
+  let mut lazyLo : Nat := 0
+  let mut lazyHi : Nat := 0
+  let mut srcLo : Nat := 0
+  let mut srcHi : Nat := 0
+  let mut resLo : Nat := 0
+  let mut resHi : Nat := 0
+  let mut srcHits : Nat := 0
+  let mut resHits : Nat := 0
+  for r in [0:6] do
+    let abPath := s!"{abDir}/ablation-{r}.sst"
+    let t0 ← IO.monoNanosNow
+    let .ok _ ← SstTable.flushStore abStore abPath | return 1
+    let t1 ← IO.monoNanosNow
+    let .ok opened ← SstTable.openSst abPath | return 1
+    let t2 ← IO.monoNanosNow
+    let .ok _ ← SstTable.openSstLazy abPath | return 1
+    let t3 ← IO.monoNanosNow
+    let mut sh : Nat := 0
+    for i in [0:500] do
+      if (SstTable.getFromSource? opened.entries
+            (LeanSys.Posix.ByteSource.ofByteArray opened.rawBuf)
+            (LeanSys.Posix.ByteSlice.ofString s!"key-{i}")).isSome then
+        sh := sh + 1
+    let t4 ← IO.monoNanosNow
+    let mut rh : Nat := 0
+    for i in [0:500] do
+      if (SstTable.getSlice? opened s!"key-{i}").isSome then
+        rh := rh + 1
+    let t5 ← IO.monoNanosNow
+    let fUs := (t1 - t0) / 1000
+    let oUs := (t2 - t1) / 1000
+    let lUs := (t3 - t2) / 1000
+    let sUs := (t4 - t3) / 1000
+    let rUs := (t5 - t4) / 1000
+    flushLo := if flushLo == 0 then fUs else Nat.min flushLo fUs
+    flushHi := Nat.max flushHi fUs
+    openLo := if openLo == 0 then oUs else Nat.min openLo oUs
+    openHi := Nat.max openHi oUs
+    lazyLo := if lazyLo == 0 then lUs else Nat.min lazyLo lUs
+    lazyHi := Nat.max lazyHi lUs
+    srcLo := if srcLo == 0 then sUs else Nat.min srcLo sUs
+    srcHi := Nat.max srcHi sUs
+    resLo := if resLo == 0 then rUs else Nat.min resLo rUs
+    resHi := Nat.max resHi rUs
+    srcHits := sh
+    resHits := rh
+
   IO.FS.removeDirAll pBench
-  IO.println s!"\{\"ok\":true,\"iters\":{iters},\"hash_mb_per_s\":{hashMbPerSec},\"codec_ops_per_s\":{codecOpsPerSec},\"wal_frames_per_s\":{walFramesPerSec},\"sst_ops_per_s\":{sstOpsPerSec},\"checksum\":{hAcc ^^^ tokSum.toUInt64 ^^^ hits.toUInt64}}"
+  IO.println s!"\{\"ok\":true,\"iters\":{iters},\"hash_mb_per_s\":{hashMbPerSec},\"codec_ops_per_s\":{codecOpsPerSec},\"wal_frames_per_s\":{walFramesPerSec},\"sst_ops_per_s\":{sstOpsPerSec},\"checksum\":{hAcc ^^^ tokSum.toUInt64 ^^^ hits.toUInt64},\"ablation\":\{\"reps\":6,\"keys\":500,\"flush_store_us\":[{flushLo},{flushHi}],\"open_sst_us\":[{openLo},{openHi}],\"open_sst_lazy_us\":[{lazyLo},{lazyHi}],\"get_from_source_us\":[{srcLo},{srcHi}],\"get_slice_us\":[{resLo},{resHi}],\"source_hits\":{srcHits},\"slice_hits\":{resHits}}}"
   return 0
 
 end LeanSys.Core

@@ -16,6 +16,49 @@ open LeanSys.Spec
 open LeanSys.Posix
 open LeanSys.Hash (byteAt readWord64LE)
 
+/-- JSON-RPC 2.0 response held over a borrowed `ByteSlice` body (the request side is
+    `parseRequestSource?`; Wave 1 adds the multi-span response encoder). -/
+structure BorrowedRpcResponse where
+  idRaw? : Option String
+  body   : ByteSlice
+
+/-- Prefix through `"result":`. Built by the same interpolation the owning encoder uses. -/
+def successHead (idRaw? : Option String) : ByteArray :=
+  let idField := idRaw?.getD "null"
+  s!"\{\"jsonrpc\":\"2.0\",\"id\":{idField},\"result\":".toUTF8
+
+/-- Prefix through `"message":"` — the JSON string opening quote is part of the head, so the
+    borrowed message bytes land inside a quoted JSON string exactly as shipped
+    `JsonRpc.formatError` emits them. -/
+def errorHead (idRaw? : Option String) (code : Int) : ByteArray :=
+  let idField := idRaw?.getD "null"
+  s!"\{\"jsonrpc\":\"2.0\",\"id\":{idField},\"error\":\{\"code\":{code},\"message\":\"".toUTF8
+
+/-- Render a JSON-RPC 2.0 success response as borrowed spans. The result bytes are not copied. -/
+def formatSuccessSource (idRaw? : Option String) (result : ByteSlice) : Array WireSpan :=
+  #[WireSpan.bytes (successHead idRaw?), WireSpan.slice result, WireSpan.bytes "}".toUTF8]
+
+/-- Render a JSON-RPC 2.0 error response as borrowed spans. The message bytes are not copied
+    and are not passed through `toStringLossy`. -/
+def formatErrorSource (idRaw? : Option String) (code : Int) (message : ByteSlice) : Array WireSpan :=
+  #[WireSpan.bytes (errorHead idRaw? code), WireSpan.slice message,
+    WireSpan.bytes "\"}}".toUTF8]
+
+/-- Raw byte shape of the borrowed success encoder: `head ++ borrowed result ++ "}"`. -/
+theorem formatSuccessSource_raw (idRaw? : Option String) (result : ByteSlice) :
+    flattenSpans (formatSuccessSource idRaw? result) =
+      successHead idRaw? ++ result.toByteArray ++ "}".toUTF8 := by
+  unfold formatSuccessSource flattenSpans
+  simp [WireSpan.toByteArray, ByteArray.append_assoc]
+
+/-- Raw byte shape of the borrowed error encoder: `head ++ borrowed message ++ "\"}}"`, with the
+    message already inside a quoted JSON string. -/
+theorem formatErrorSource_raw (idRaw? : Option String) (code : Int) (message : ByteSlice) :
+    flattenSpans (formatErrorSource idRaw? code message) =
+      errorHead idRaw? code ++ message.toByteArray ++ "\"}}".toUTF8 := by
+  unfold formatErrorSource flattenSpans
+  simp [WireSpan.toByteArray, ByteArray.append_assoc]
+
 /-- Zero-copy JSON key-value tape entry pointing into a backing `ByteArray`. -/
 structure JsonTapeEntry where
   keyOff   : Nat
