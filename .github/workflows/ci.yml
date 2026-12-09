@@ -182,6 +182,7 @@ jobs:
           key: turbo-lean-bin-${{ runner.os }}-${{ runner.arch }}-${{ env.TURBO_LEAN_COMMIT }}
 
       - name: Install pinned turbo-lean CLI binary
+        id: verifier
         if: ${{ steps.docs.outputs.skip != 'true' }}
         run: |
           set -euo pipefail
@@ -199,6 +200,7 @@ jobs:
             echo "$TURBO_LEAN_COMMIT" > "$BIN_DIR/.commit"
           fi
           echo "$BIN_DIR" >> "$GITHUB_PATH"
+          echo "binary=$BIN_DIR/turbo-lean" >> "$GITHUB_OUTPUT"
           "$BIN_DIR/turbo-lean" --version
 
       - name: Install pinned cache transport
@@ -269,17 +271,25 @@ jobs:
           export PATH="$HOME/.elan/bin:$PATH"
           cargo test -- --nocapture
 
-      - name: Stage verified project cache for publication
-        if: steps.docs.outputs.skip != 'true' && success() && steps.cache-trust.outputs.trusted_cache_write == 'true'
+      - name: Export verified module cones with the pinned project verifier
+        if: steps.docs.outputs.skip != 'true' && steps.cache-trust.outputs.trusted_cache_write == 'true'
+        uses: Th0rgal/turbo-lean/.github/actions/stage-cache-cones@b5db2bf2d3f0855ab23ec9a8fecb1ab4fd7a4c98
+        with:
+          producer: ${{ steps.verifier.outputs.binary }}
+          targets: |
+            LeanSys
+            lean-sys-core
+          stage-dir: ${{ runner.temp }}/lean-sys-cas-stage
+
+      - name: Stage scoped cache and transport for publication
+        if: steps.docs.outputs.skip != 'true' && steps.cache-trust.outputs.trusted_cache_write == 'true'
         env:
           CACHE_CLIENT: ${{ steps.transport.outputs.binary }}
         run: |
           set -euo pipefail
           turbo-lean --json gc --max-reclaimable-bytes 2147483648 || true
           STAGE_DIR="$RUNNER_TEMP/lean-sys-cas-stage"
-          mkdir -p "$STAGE_DIR" "$RUNNER_TEMP/.turbo-pack"
-          "$CACHE_CLIENT" cache scope --project-dir . --repo "$GITHUB_REPOSITORY" \
-            --out "$STAGE_DIR/scope.json" --pack-out "$STAGE_DIR/cache.tlpack"
+          mkdir -p "$RUNNER_TEMP/.turbo-pack"
           cp "$STAGE_DIR/cache.tlpack" "$RUNNER_TEMP/.turbo-pack/cache.tlpack"
           cp "$CACHE_CLIENT" "$STAGE_DIR/turbo-lean"
           (cd "$STAGE_DIR" && sha256sum cache.tlpack scope.json turbo-lean > sha256sums.txt)
