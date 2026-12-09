@@ -25,6 +25,7 @@ import LeanSys.H3
 import LeanSys.Reactor
 import LeanSys.Sandbox
 import LeanSys.Par
+import LeanSys.Wave3
 
 namespace LeanSys
 
