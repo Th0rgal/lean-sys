@@ -86,40 +86,50 @@ Surveyed at `2026-12-08`; each repo tips a bespoke reimplementation of a `lean-s
 
 **Goal.** Remove the allocation copies that Orb/turbo-lean pay per request/stream frame, delete the bespoke JSON-RPC/SSE framing, and tighten the SST lazy-open invariant — with **no** new C surface. `ByteSlice`/`BorrowedSlice`/`ByteSource` already exist (`LeanSys/Posix.lean:137`, `:209`, `:286`); Wave 1 only threads them through the remaining hot paths.
 
-### 3.1 Frozen signatures (Wave 1)
+### 3.1 Shipped signatures (Wave 1)
 
-All unshipped functions below are **`Frozen target obligation (Wave 1)`** (§0.1). Zero-copy target APIs are declared `opaque` here (never implemented with `.toByteArray` / `toStringLossy` copy bodies) and pinned by observable-equivalence theorems against the shipped owning APIs.
+Everything below shipped on `feat/wave1-zerocopy-lsm`, `sorry`-free, with **0 new C LOC**. The
+frozen §3.1 statements are kept as the *contract*, and each place where the shipped statement
+departs from the literal freeze is listed in **§3.1.1** and carries a `spec:relax-constraint` /
+`spec:bug-gap` tag in the PR's `## Spec Brief`.
+
+Two deviations from the freeze are structural and are settled here rather than per-theorem:
+
+1. **Spans are `ByteSlice` / `Array WireSpan`, not `ByteSource` / `ByteArray`.** `ByteSource` has
+   two constructors (`.heap s` and `.borrowed v`); only `.heap` has a `ByteArray` to alias, so a
+   `ByteSlice` window is the only span that can be handed to an encoder **without a copy**. Every
+   shipped encoder therefore takes a `ByteSlice` and returns `Array WireSpan` (a gather-write plan:
+   `.bytes` owns short framing, `.slice` aliases the borrowed window).
+2. **The observable theorems are stated against the shipped owning APIs**, not against an owned
+   duplicate. `LeanSys.Codec` cannot import `LeanSys.JsonRpc`, so the shipped-equivalence theorems
+   live in `LeanSys/JsonRpc.lean`; `LeanSys/Codec.lean` carries the hypothesis-free raw-byte shape
+   theorems (`formatSuccessSource_raw`, `formatErrorSource_raw`).
 
 ```lean
 namespace LeanSys.Http
 
-/-- Encode one chunked-body chunk directly from a borrowed source (zero-copy target). -/
-opaque encodeHttpChunkSource (chunk : LeanSys.Posix.ByteSource) : ByteArray
+/-- Encode one chunk as `#[header, borrowed payload, CRLF]`. The payload span is not copied. -/
+def encodeHttpChunkSource (payload : LeanSys.Posix.ByteSlice) : Array LeanSys.Posix.WireSpan
 
-/-- Decode a chunked body, returning borrowed `ByteSource` spans without compacting into one `ByteArray`. -/
-opaque decodeChunkedBodySources? (raw : LeanSys.Posix.ByteSource)
-    (maxBytes : Nat := maxHttpBodyBytes) : Option (Array LeanSys.Posix.ByteSource)
+/-- Walk chunk headers in `raw` and return each payload as `⟨raw, off, len⟩`. No payload copy. -/
+def decodeChunkedBodySources? (raw : ByteArray)
+    (maxBytes : Nat := maxHttpBodyBytes) : Option (Array LeanSys.Posix.ByteSlice)
 
-/-- Serialize a response whose body stays a borrowed `ByteSource` (§ Orb `Proxy.lean:1771-1774` alloc+append). -/
-opaque toWireBytesSource (r : HttpResponse) (body : LeanSys.Posix.ByteSource) : ByteArray
+/-- Header bytes plus one borrowed body span. `Content-Length` is read off the borrowed window. -/
+def toWireBytesSource (r : HttpResponse) (body : LeanSys.Posix.ByteSlice) : Array LeanSys.Posix.WireSpan
 
-/-- **Frozen target obligation (Wave 1):** borrowed chunk encoding matches shipped `encodeHttpChunk`
-    (`LeanSys/Http.lean:837`) byte-for-byte. -/
-theorem encodeHttpChunkSource_observable (chunk : LeanSys.Posix.ByteSource) :
-    encodeHttpChunkSource chunk =
-      encodeHttpChunk (LeanSys.Posix.ByteSlice.ofByteArray chunk.toByteArray) := by sorry
+theorem encodeHttpChunkSource_observable (payload : LeanSys.Posix.ByteSlice) :
+    LeanSys.Posix.flattenSpans (encodeHttpChunkSource payload) = encodeHttpChunk payload
 
-/-- **Frozen target obligation (Wave 1):** the borrowed serialiser emits byte-identically to the
-    shipped owning `toWireBytes` (`LeanSys/Http.lean:73`) on the same body. -/
-theorem toWireBytesSource_observable (r : HttpResponse) (body : LeanSys.Posix.ByteSource) :
-    toWireBytesSource r body = HttpResponse.toWireBytes { r with body := body.toByteArray } := by sorry
+theorem decodeChunkedBodySources?_observable (raw : ByteArray) (maxBytes : Nat) :
+    (decodeChunkedBodySources? raw maxBytes).map (fun spans => catSpans spans.toList) =
+      decodeChunkedBody? raw maxBytes
 
-/-- **Frozen target obligation (Wave 1):** concatenating the borrowed decode spans' bytes equals the
-    shipped `decodeChunkedBody?` output (when it succeeds), so the borrowed split loses no byte. -/
-theorem decodeChunkedBodySources?_observable (raw : LeanSys.Posix.ByteSource) (maxBytes : Nat) :
-    (decodeChunkedBodySources? raw maxBytes).map
-        (fun spans => spans.toList.foldl (fun acc sp => acc ++ sp.toByteArray) ByteArray.empty)
-      = decodeChunkedBody? raw.toByteArray maxBytes := by sorry
+/-- `hfit` is what makes the borrowed length agree with the materialized length. -/
+theorem toWireBytesSource_observable (r : HttpResponse) (body : LeanSys.Posix.ByteSlice)
+    (hfit : body.off + body.len ≤ body.ba.size) :
+    LeanSys.Posix.flattenSpans (toWireBytesSource r body) =
+      HttpResponse.toWireBytes { r with body := body.toByteArray }
 
 end LeanSys.Http
 ```
@@ -127,29 +137,28 @@ end LeanSys.Http
 ```lean
 namespace LeanSys.Codec
 
-/-- JSON-RPC 2.0 response held over a borrowed `ByteSource` body (the request side is already
-    `parseRequestSource?`, `LeanSys/JsonRpc.lean:75`; Wave 1 adds the response encoder). -/
+/-- JSON-RPC 2.0 response held over a borrowed `ByteSlice` body. -/
 structure BorrowedRpcResponse where
   idRaw? : Option String
-  body   : LeanSys.Posix.ByteSource
+  body   : LeanSys.Posix.ByteSlice
 
-/-- Render a JSON-RPC 2.0 success/error response directly from a borrowed `ByteSource` without
-    string concatenation (zero-copy target). -/
-opaque formatSuccessSource (idRaw? : Option String) (result : LeanSys.Posix.ByteSource) : ByteArray
-opaque formatErrorSource (idRaw? : Option String) (code : Int) (message : LeanSys.Posix.ByteSource) : ByteArray
+/-- Prefix through `"result":` / through `"message":"` (the JSON string opening quote is part of
+    the head, so the borrowed bytes land inside a quoted JSON string exactly as shipped
+    `JsonRpc.formatError` emits them). -/
+def successHead (idRaw? : Option String) : ByteArray
+def errorHead (idRaw? : Option String) (code : Int) : ByteArray
 
-/-- **Frozen target obligation (Wave 1):** borrowed success response matches shipped
-    `LeanSys.JsonRpc.formatSuccess` (`LeanSys/JsonRpc.lean:56`). -/
-theorem formatSuccessSource_observable (idRaw? : Option String) (result : LeanSys.Posix.ByteSource) :
-    formatSuccessSource idRaw? result =
-      (LeanSys.JsonRpc.formatSuccess idRaw? result.toStringLossy).toUTF8 := by sorry
+def formatSuccessSource (idRaw? : Option String) (result : ByteSlice) : Array WireSpan
+def formatErrorSource (idRaw? : Option String) (code : Int) (message : ByteSlice) : Array WireSpan
 
-/-- **Frozen target obligation (Wave 1):** borrowed error response matches shipped
-    `LeanSys.JsonRpc.formatError` (`LeanSys/JsonRpc.lean:61`). -/
-theorem formatErrorSource_observable (idRaw? : Option String) (code : Int)
-    (message : LeanSys.Posix.ByteSource) :
-    formatErrorSource idRaw? code message =
-      (LeanSys.JsonRpc.formatError idRaw? code message.toStringLossy).toUTF8 := by sorry
+/-- Hypothesis-free raw byte shapes: `head ++ borrowed window ++ tail`. -/
+theorem formatSuccessSource_raw (idRaw? : Option String) (result : ByteSlice) :
+    flattenSpans (formatSuccessSource idRaw? result) =
+      successHead idRaw? ++ result.toByteArray ++ "}".toUTF8
+
+theorem formatErrorSource_raw (idRaw? : Option String) (code : Int) (message : ByteSlice) :
+    flattenSpans (formatErrorSource idRaw? code message) =
+      errorHead idRaw? code ++ message.toByteArray ++ "\"}}".toUTF8
 
 end LeanSys.Codec
 ```
@@ -157,12 +166,38 @@ end LeanSys.Codec
 ```lean
 namespace LeanSys.JsonRpc
 
-/-- **Definitional identity on main@2697f7f5 (provable by rfl)** — the shipped
-    `parseRequestBorrowed?` (`LeanSys/JsonRpc.lean:95`) already frames over a `BorrowedSlice`
-    and rejects the same `verifyJsonRpcFrame`-gated frames as `parseRequestSource?`. -/
+/-- Bytes of the shipped owning encoders, split the same way the borrowed heads are. -/
+theorem formatSuccess_bytes (idRaw? : Option String) (resultJson : String) :
+    (formatSuccess idRaw? resultJson).toUTF8 =
+      LeanSys.Codec.successHead idRaw? ++ resultJson.toUTF8 ++ "}".toUTF8
+
+theorem formatError_bytes (idRaw? : Option String) (code : Int) (message : String) :
+    (formatError idRaw? code message).toUTF8 =
+      LeanSys.Codec.errorHead idRaw? code ++ message.toUTF8 ++ "\"}}".toUTF8
+
+theorem toStringLossy_toUTF8 (s : LeanSys.Posix.ByteSlice) (h : s.toByteArray.IsValidUTF8) :
+    s.toStringLossy.toUTF8 = s.toByteArray
+
+/-- **Observable obligation, shipped-API form.** Byte-identical to shipped `formatSuccess` /
+    `formatError` on any valid-UTF-8 borrowed window. -/
+theorem formatSuccessSource_observable (idRaw? : Option String) (result : LeanSys.Posix.ByteSlice)
+    (hutf8 : result.toByteArray.IsValidUTF8) :
+    flattenSpans (formatSuccessSource idRaw? result) =
+      (formatSuccess idRaw? result.toStringLossy).toUTF8
+
+theorem formatErrorSource_observable (idRaw? : Option String) (code : Int)
+    (message : LeanSys.Posix.ByteSlice) (hutf8 : message.toByteArray.IsValidUTF8) :
+    flattenSpans (formatErrorSource idRaw? code message) =
+      (formatError idRaw? code message.toStringLossy).toUTF8
+
+/-- **Concrete counterexample behind the `spec:relax-constraint` entry.** `ByteSlice.toStringLossy`
+    is `String.fromUTF8!`, which is only a function on valid UTF-8; `#[0xFF]` has no value on the
+    frozen right-hand side, so the literal §3.1 statement is not a proposition for arbitrary bytes. -/
+theorem formatErrorSource_frozen_not_total :
+    ∃ message : LeanSys.Posix.ByteSlice, (String.fromUTF8? message.toByteArray).isNone = true
+
 theorem parseRequestBorrowed?_frozen (v : LeanSys.Posix.BorrowedSlice) :
-    parseRequestBorrowed? v = parseRequestSource? (LeanSys.Posix.ByteSource.ofBorrowed v) :=
-  rfl
+    parseRequestBorrowed? v = parseRequestSource? (LeanSys.Posix.ByteSource.ofBorrowed v) := rfl
 
 end LeanSys.JsonRpc
 ```
@@ -170,27 +205,29 @@ end LeanSys.JsonRpc
 ```lean
 namespace LeanSys.Store
 
-/-- Borrowed value lookup: the returned slice aliases the handle's value buffer (no `ByteArray` copy). -/
-def getSlice? (h : Handle) (key : String) : Option LeanSys.Posix.ByteSlice :=
-  (h.kv.get? key).map LeanSys.Posix.ByteSlice.ofByteArray
+/-- Borrowed value lookup: `⟨v, 0, v.size⟩`, no `.extract`. -/
+def getSlice? (h : Handle) (key : String) : Option LeanSys.Posix.ByteSlice
 
-/-- Decode a WAL frame at `offset` over a borrowed source, mirroring `decodeWalFrameAt`
-    (`LeanSys/Store.lean:200`) without materializing the payload `ByteArray` (zero-copy target). -/
-opaque decodeWalFrameSlicesAt (src : LeanSys.Posix.ByteSource) (offset : Nat) :
-    Option (String × LeanSys.Posix.ByteSource × Nat)
+/-- Decode a WAL frame whose payload is a window of `src`'s backing buffer. `none` for `.borrowed`. -/
+def decodeWalFrameSlicesAt (src : LeanSys.Posix.ByteSource) (offset : Nat) :
+    Option (String × LeanSys.Posix.ByteSlice × Nat)
 
-/-- **Frozen target obligation (Wave 1):** materializing the borrowed `getSlice?` slice equals the
-    shipped owning `Store.get?` (`LeanSys/Store.lean:414`) byte-for-byte. -/
 theorem getSlice?_observable (h : Handle) (key : String) :
-    (getSlice? h key).map LeanSys.Posix.ByteSlice.toByteArray = Store.get? h key := by sorry
+    (getSlice? h key).map LeanSys.Posix.ByteSlice.toByteArray = get? h key
 
-/-- **Frozen target obligation (Wave 1):** the borrowed WAL frame decode yields the same key,
-    payload bytes, and next-offset as the shipped `decodeWalFrameAt`. -/
-theorem decodeWalFrameSlicesAt_observable (src : LeanSys.Posix.ByteSource) (offset : Nat) :
-    (decodeWalFrameSlicesAt src offset).map
-        (fun (k, s, n) => (k, s.toByteArray, n))
-      = (decodeWalFrameAt src.toByteArray offset).map (fun (k, sl, n) => (k, sl.toByteArray, n)) := by
-  sorry
+/-- **The documented `.borrowed` limitation, pinned.** -/
+theorem decodeWalFrameSlicesAt_borrowed (v : LeanSys.Posix.BorrowedSlice) (offset : Nat) :
+    decodeWalFrameSlicesAt (.borrowed v) offset = none
+
+/-- Explicit hypothesis: `src` is a full-buffer heap window; `False` for every `.borrowed` source. -/
+def coversAll (src : LeanSys.Posix.ByteSource) : Prop
+
+theorem walFrameSlice_holds : WalFrameSliceSpec decodeWalFrameSlicesAt
+
+theorem decodeWalFrameSlicesAt_observable (src : LeanSys.Posix.ByteSource) (offset : Nat)
+    (hcover : coversAll src) :
+    (decodeWalFrameSlicesAt src offset).map (fun (k, s, n) => (k, s.toByteArray, n))
+      = (decodeWalFrameAt src.toByteArray offset).map (fun (k, sl, n) => (k, sl.toByteArray, n))
 
 end LeanSys.Store
 ```
@@ -198,13 +235,34 @@ end LeanSys.Store
 ```lean
 namespace LeanSys.Mmap.ShmRing
 
-/-- Pop one message as a borrowed `LeanSys.Posix.ByteSlice` pinned for the duration of `k`
-    (zero-copy target replacing `pop?`'s `ByteArray` copy, `LeanSys/Mmap.lean:173`). -/
-opaque withPopSlice {α : Type} (r : ShmRing) (k : LeanSys.Posix.ByteSlice → IO α) :
+/-- Pure frame plan shared by `withPopSlice`: the tail cursor after consuming the `4 + msgLen`
+    frame at `tail`, or `none`. The only place `withPopSlice` decides whether a frame is consumed. -/
+def popFrameTail? (head tail cap : UInt64) (msgLen : Nat) : Option UInt64
+
+/-- Pop one message and hand the payload bytes to `k` as `⟨buf, 0, len⟩`. The tail advances
+    exactly like `pop?`, and a payload that wraps the ring is read through the same two-read
+    `readCircularShared` path `pop?` uses. -/
+def withPopSlice {α : Type} (r : ShmRing) (k : LeanSys.Posix.ByteSlice → IO α) :
     IO (LeanSys.Posix.SysResult (Option α))
+
+theorem popFrameTail?_eq (head tail cap : UInt64) (msgLen : Nat) (n : UInt64) :
+    popFrameTail? head tail cap msgLen = some n ↔
+      4 + msgLen ≤ (head - tail).toNat ∧ n = tail + (4 + msgLen).toUInt64 ∧
+        verifyRingCursor head n cap 0 = 1
 
 end LeanSys.Mmap.ShmRing
 ```
+
+#### 3.1.1 Deviations from the frozen §3.1 statements
+
+| Frozen obligation | Shipped statement | Tag | Why |
+| --- | --- | --- | --- |
+| `formatSuccessSource_observable` / `formatErrorSource_observable` with **no** hypothesis | `… (hutf8 : message.toByteArray.IsValidUTF8)` plus hypothesis-free `formatSuccessSource_raw` / `formatErrorSource_raw` | `spec:relax-constraint` | The frozen right-hand side routes the window through `ByteSlice.toStringLossy = String.fromUTF8!`, which **panics** on invalid UTF-8. Counterexample: `message = ⟨#[0xFF], 0, 1⟩` (`formatErrorSource_frozen_not_total`). |
+| `toWireBytesSource_observable` with **no** hypothesis | `… (hfit : body.off + body.len ≤ body.ba.size)` | `spec:relax-constraint` | `Content-Length` is now read off the borrowed window (`body.len`, no copy). It equals `body.toByteArray.size` only for an in-bounds window (`byteSlice_size_toByteArray`). |
+| `decodeWalFrameSlicesAt_observable` with **no** hypothesis | `… (hcover : coversAll src)` plus `decodeWalFrameSlicesAt_borrowed` | `spec:relax-constraint` | The result is a `ByteSlice`, which is `ByteArray`-backed; an external `(ptr, len)` source has no backing `ByteArray` to alias, so `.borrowed` returns `none`. A `BorrowedSlice`-returning decoder needs a pointer-side `xxh64` and is Wave 2 C-budget work. |
+| `withPopSlice` as a zero-copy replacement for `pop?` | `withPopSlice` copies the frame bytes out of the `mmap` exactly like `pop?`; the load-bearing fix is that it **never loses a message** | `spec:bug-gap` | `ByteSlice` is `ByteArray`-backed. A genuine zero-copy ring pop needs `MmapRegion.withPayloadView` / `BorrowedSlice` and non-zero C LOC, which Wave 1 forbids. Round-2 found the pre-fix version returned `.ok none` forever on a wrapped frame; `selfTestWave1Features` now wraps a 64-byte ring and asserts the message is returned once and then `none`. |
+| `withPopSlice_eq_pop` (IO equality) | dropped; replaced by `popFrameTail?_eq` | `spec:bug-gap` | The Round-2 version mentioned neither `withPopSlice` nor `pop?` — it was stated over a pure `contiguousPop` model. `IO` equality between two `mmap`-driven actions is not provable in this TCB (`0 import Lean`), so the tail-handling decision function is pinned instead. |
+
 
 ### 3.2 Frozen spec: `parseSstDirectory?` strict-sortedness & zero-copy `ByteSlice` lookup
 
@@ -380,7 +438,72 @@ theorem sstLookupMutant_refuted : ¬ SstLookupSpec sstLookupMutant := by
 end LeanSys.Lsm
 ```
 
-### 3.3 Ablation rules
+### 3.3 Status (shipped)
+
+The frozen §3.1 surfaces and Spec Card 6.1 theorems are shipped, `sorry`-free, on `feat/wave1-zerocopy-lsm`: `encodeHttpChunkSource`, `decodeChunkedBodySources?`, `toWireBytesSource`, `formatSuccessSource`, `formatErrorSource`, `BorrowedRpcResponse`, `parseRequestBorrowed?`, `Store.getSlice?`, `decodeWalFrameSlicesAt`, `ShmRing.withPopSlice`, `popFrameTail?`, `parseSstDirectory?_sorted`, `bsearchDir_sound_complete`, and `getFromSource?_sound_sorted`. `selfTestWave1Features` exercises each of those plus duplicate, unsorted, and truncated SST-directory rejection, **and a 64-byte `ShmRing` wrap regression** (two 16-byte frames drained so the tail sits at cursor 40, then a 40-byte message whose payload straddles the arena end must be returned exactly once and then `none`).
+
+`turbo-lean --json audit-spec LeanSys` over **all** audited files reports **`168/168` tight, `0 vacuous`, `0 trivial`** (`LeanSys/Lsm.lean` **`46/46`**). The previous PR body claimed `163/163` and `47/47`; both were wrong and are corrected here. Per-file: `Spec.lean` 66, `Lsm.lean` 46, `Par.lean` 21, `Contracts/SpeculativeGate.lean` 7, `JsonRpc.lean` 7, `Http.lean` 6, `Store.lean` 5, `Contracts/MetaGate.lean` 3, `Codec.lean` 2, `Gate.lean` 2, `Hash.lean` 2, `Mmap.lean` 1.
+
+**Known build warnings (not errors, left as-is).** `lake build` emits 4 `linter.unusedSimpArgs` warnings, all in `LeanSys/Lsm.lean` — lines 1063 (`↓reduceIte`), 1115 (`↓reduceIte`), 1166 (`↓reduceIte`) and 1316 (`LeanSys.Posix.ByteSlice.toByteArray`). They are redundant `simp` arguments, not proof failures: every theorem still typechecks and the audit above is clean. Removing them would change `LeanSys/**` and invalidate the §3.4 benchmark fingerprint, so they are deliberately deferred.
+
+### 3.4 Ablation notes
+
+Both tables below are produced by the **checked-in** harness, `./.lake/build/bin/lean-sys-core bench 4000` — there is no ad-hoc measurement script, so every number here is reproducible.
+
+**Provenance.** Baseline `7cbea91504cdc33a02347e7e09558d2cb3ed5ca8` (`origin/main` at measurement time; `origin/main` has since advanced to `c5bdaee`, which touches only `.github/workflows/ci.yml` and cannot change the binary). Measured head `4c133941b1c935a191063a04a777ecf2f283a67a`. Both built with `SANDBOXED_ALLOW_RAW_LAKE=1 LEAN_NUM_THREADS=8 lake build`, `Build completed successfully (79 jobs).`, exit 0, on Lean 4.36.0 (commit `611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9`); builds strictly sequential.
+
+| | baseline `7cbea91` | head `4c13394` |
+| --- | --- | --- |
+| `HEAD^{tree}` | `a1bed99e3584bb4e642314a1590b1ec0fa58c073` | `0c099f9b5155a60016ac2aa473a42d61adef25a1` |
+| `git ls-tree -r HEAD -- LeanSys c src \| sha256sum` | `faa48e145d4b3bac62f14474ddb8e619263837bb9b882c596072ac206ff0403c` | `3225a7713465d747ce8c8808fb9cc3e6e6a91fe7f1855c306ab445ae743992f4` |
+| binary sha256 | `40284bb5e348fff4c648058aeaf4c1bb4f25e225ed12f82e7cc946d95bc2c4d2` (8601072 B) | `ac14e9f6fa00dfafc8184388dce6d521fd53ddfddda1e77db0a738d7252a42b6` (8862848 B) |
+
+Both binaries self-test exit 0 with `"ok": true` and `c_abi_gates: 48`; the two self-test JSON documents are identical except the ephemeral `http_loopback_port`.
+
+**Contention record.** Dedicated uncontended 8-vCPU VM, `nproc` = 8 before and after. Before: `uptime` = `11:01:45 up 13 min, 1 user, load average: 1.13, 1.66, 1.09`, `/proc/loadavg` = `1.13 1.66 1.09 2/588 28049`. After: `11:01:46 up 13 min, 1 user, load average: 1.36, 1.70, 1.11`, `/proc/loadavg` = `1.36 1.70 1.11 2/589 28095`. Recorded after a 60 s settle following the builds; runnable-task count stayed 2; nothing else running. The loop was run **exactly once**, `taskset -c 2` on both binaries.
+
+**Integrity.** Exactly **one** distinct checksum across all 10 runs: `2673263261651322426`. Every run reported `"ok":true` and `"iters":4000`.
+
+Paired A/B, 5 interleaved pairs (`main`, `head`, `main`, `head`, …), `iters = 4000`. Reported as min / max / median over n = 5:
+
+| Metric | baseline `7cbea91` | head `4c13394` | median delta |
+| --- | --- | --- | --- |
+| hash MB/s | 858 / 1365 / **1081** | 1194 / 1383 / **1299** | **+20.2 %** |
+| codec ops/s | 32946486 / 52325885 / **43335066** | 29488521 / 46139826 / **38871180** | **−10.3 %** |
+| WAL frames/s | 1083851 / 1379683 / **1293537** | 1129961 / 1391881 / **1159632** | **−10.4 %** |
+| SST ops/s | 3008167 / 3939291 / **3601102** | 2498777 / 3868449 / **3043343** | **−15.5 %** |
+
+**This is not a "0 regression" result.** Intra-binary spreads are roughly 1.5× on the noisy metrics (codec spread 1.59× on the baseline, 1.56× on the head), so at n = 5 **only the hash gain separates cleanly from noise**. The codec, WAL and SST median drops sit inside the observed variance, but they are reported here as measured rather than rounded away. Wave 1 is therefore **not** claimed to be performance-neutral on codec, WAL or SST throughput.
+
+Two further caveats a reviewer should weigh:
+
+- `head_5` `sst_ops_per_s` = `3868449` is the only head run above the baseline's SST minimum (`3008167`), breaking an otherwise downward head sequence.
+- Single outlier in the whole set: `head_3` `get_from_source_us` max `1030 µs` — about **3.7×** the next-highest maximum (`278 µs`) and about **4.5×** the median of the other four maxima (`230.5 µs`) — with a normal minimum of `191 µs`, and that same run also carries the set's highest `flush_store_us` max (`553 µs`). One transient stall in that run.
+
+SST path ablation, same binary and same run, `reps = 6`, `keys = 500`, `[min, max]` µs per step. `source_hits = slice_hits = 500` on all 5 head runs. `openSstLazy` pays for the strict directory parse and is still index-only (`rawBuf` empty). `getFromSource?` is the borrowed lookup that returns a `ByteSource` window instead of an owned `ByteArray`. The baseline binary emits **no** `ablation` key on any of its 5 runs, so those three steps are one-sided by construction.
+
+| Step | baseline `7cbea91` | head `4c13394` (aggregate over 5 runs) |
+| --- | --- | --- |
+| `flushStore` | — | `[166, 553]` µs |
+| `openSst` | — | `[40, 229]` µs |
+| `openSstLazy` | — | `[46, 186]` µs |
+| `getFromSource?` (500 hits) | — | `[115, 1030]` µs |
+| `getSlice?` (500 hits, resident) | — | `[107, 270]` µs |
+
+Per-run detail for the head binary, `[min, max]` µs:
+
+| Run | `flush_store_us` | `open_sst_us` | `open_sst_lazy_us` | `get_from_source_us` | `get_slice_us` |
+| --- | --- | --- | --- | --- | --- |
+| head_1 | [179, 410] | [51, 179] | [59, 137] | [189, 278] | [159, 270] |
+| head_2 | [274, 384] | [76, 229] | [82, 186] | [186, 233] | [155, 178] |
+| head_3 | [244, 553] | [75, 225] | [82, 174] | [191, **1030**] | [159, 254] |
+| head_4 | [166, 357] | [40, 167] | [46, 169] | [115, 228] | [107, 178] |
+| head_5 | [236, 400] | [49, 143] | [68, 108] | [174, 207] | [136, 166] |
+
+**Superseded measurement.** The benchmark table in the previous revision of the PR body was measured on a contended shared node (load average ~13 on 8 cores, where repeated runs of the *same* binary varied by more than 10×) against the stale baseline `7546f17`. It is superseded in full by the run above and should not be cited.
+
+
+### 3.5 Ablation rules
 
 Wave 1 lands **only** as measured deltas:
 

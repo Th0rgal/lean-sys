@@ -848,11 +848,20 @@ def encodeHttpChunk (chunk : ByteSlice) : ByteArray :=
       String.fromUTF8! (ByteArray.mk rev.toArray)
     (hexStr ++ "\r\n").toUTF8 ++ chunk.toByteArray ++ "\r\n".toUTF8
 
-/-- Decode a complete HTTP/1.1 `Transfer-Encoding: chunked` response body (rejecting chunks exceeding `maxBytes`). -/
-def decodeChunkedBody? (raw : ByteArray) (maxBytes : Nat := maxHttpBodyBytes) : Option ByteArray := Id.run do
+/-- One step of a chunked-body walk: payload window, bytes consumed so far, cursor after the chunk. -/
+private structure ChunkStep where
+  off : Nat
+  len : Nat
+  total : Nat
+  next : Nat
+
+/-- Shared chunked-body walker. Both the owning decoder and the borrowed decoder call this,
+    so they accept and reject the same bytes. Payload bytes are not copied here. -/
+private def walkChunks (raw : ByteArray) (maxBytes : Nat) : Option (Array ChunkStep) := Id.run do
   let cap := raw.size.toUInt64
   let mut p : Nat := 0
-  let mut out := ByteArray.empty
+  let mut total : Nat := 0
+  let mut steps : Array ChunkStep := #[]
   while verifySliceBounds p.toUInt64 2 cap == 1 do
     let mut crlf : Option Nat := none
     let mut scan := p
@@ -864,13 +873,12 @@ def decodeChunkedBody? (raw : ByteArray) (maxBytes : Nat := maxHttpBodyBytes) : 
     let some lineEnd := crlf | return none
     if lineEnd == p || verifySliceBounds p.toUInt64 (lineEnd - p).toUInt64 cap != 1 ||
        verifySliceBounds 0 (lineEnd - p).toUInt64 64 != 1 then return none
-    -- Parse hex chunk size (ignoring optional `;chunk-ext`)
     let mut chunkLen : Nat := 0
     let mut digitsSeen := false
     let mut idx := p
     while verifySliceBounds idx.toUInt64 1 lineEnd.toUInt64 == 1 do
       let b := raw.get! idx
-      if b == 59 then break -- ';'
+      if b == 59 then break
       match pctNib? b with
       | some nib =>
         digitsSeen := true
@@ -881,12 +889,11 @@ def decodeChunkedBody? (raw : ByteArray) (maxBytes : Nat := maxHttpBodyBytes) : 
     if !digitsSeen then return none
     p := lineEnd + 2
     if chunkLen == 0 then
-      -- RFC 9112 §7.1.3: consume optional trailer lines up to terminating empty `\r\n`
       let mut tp := p
       let mut trailerLines : Nat := 0
       while verifySliceBounds tp.toUInt64 2 cap == 1 do
         if raw.get! tp == 13 && raw.get! (tp + 1) == 10 then
-          return some out
+          return some steps
         if verifySliceBounds trailerLines.toUInt64 1 64 != 1 then
           return none
         let mut tEnd : Option Nat := none
@@ -899,7 +906,6 @@ def decodeChunkedBody? (raw : ByteArray) (maxBytes : Nat := maxHttpBodyBytes) : 
         let some te := tEnd | return none
         if verifySliceBounds tp.toUInt64 (te - tp).toUInt64 cap != 1 ||
            verifySliceBounds 0 (te - tp).toUInt64 8192 != 1 then return none
-        -- Require colon inside trailer header field and no bare control bytes
         let mut colonAt : Option Nat := none
         let mut k := tp
         while verifySliceBounds k.toUInt64 1 te.toUInt64 == 1 do
@@ -912,14 +918,25 @@ def decodeChunkedBody? (raw : ByteArray) (maxBytes : Nat := maxHttpBodyBytes) : 
         trailerLines := trailerLines + 1
         tp := te + 2
       return none
-    if verifySliceBounds out.size.toUInt64 chunkLen.toUInt64 maxBytes.toUInt64 != 1 ||
+    if verifySliceBounds total.toUInt64 chunkLen.toUInt64 maxBytes.toUInt64 != 1 ||
        verifySliceBounds p.toUInt64 (chunkLen + 2).toUInt64 cap != 1 then
       return none
     if raw.get! (p + chunkLen) != 13 || raw.get! (p + chunkLen + 1) != 10 then
       return none
-    out := out ++ raw.extract p (p + chunkLen)
+    steps := steps.push { off := p, len := chunkLen, total := total, next := p + chunkLen + 2 }
+    total := total + chunkLen
     p := p + chunkLen + 2
   return none
+
+private def chunkSpan (raw : ByteArray) (st : ChunkStep) : LeanSys.Posix.ByteSlice :=
+  { ba := raw, off := st.off, len := st.len }
+
+private def catSpans (spans : List LeanSys.Posix.ByteSlice) : ByteArray :=
+  spans.foldl (fun acc s => acc ++ s.toByteArray) ByteArray.empty
+
+/-- Decode a complete HTTP/1.1 `Transfer-Encoding: chunked` response body (rejecting chunks exceeding `maxBytes`). -/
+def decodeChunkedBody? (raw : ByteArray) (maxBytes : Nat := maxHttpBodyBytes) : Option ByteArray :=
+  (walkChunks raw maxBytes).map fun steps => catSpans ((steps.toList.map (chunkSpan raw)))
 
 /-- Check whether a comma-separated HTTP header value contains case-insensitive token `needle`. -/
 private def headerContainsTokenCI (hdrVal : String) (needle : String) : Bool := Id.run do
@@ -985,5 +1002,96 @@ def buildWebSocketUpgradeResponse? (req : HttpRequest) (protocol? : Option Strin
     protoHdr ++
     "\r\n"
   ).toUTF8
+
+private def chunkHex (n0 : Nat) : ByteArray :=
+  let hexChars := "0123456789abcdef".toUTF8
+  let hexStr : String := Id.run do
+    let mut n := n0
+    let mut rev : List UInt8 := []
+    while n > 0 do
+      rev := hexChars.get! (n &&& 0xF) :: rev
+      n := n >>> 4
+    String.fromUTF8! (ByteArray.mk rev.toArray)
+  (hexStr ++ "\r\n").toUTF8
+
+/-- Encode one chunk as `#[header, borrowed payload, CRLF]`. The payload span is not copied. -/
+def encodeHttpChunkSource (payload : LeanSys.Posix.ByteSlice) : Array LeanSys.Posix.WireSpan :=
+  if payload.len == 0 then
+    #[.bytes "0\r\n\r\n".toUTF8]
+  else
+    #[.bytes (chunkHex payload.len), .slice payload, .bytes "\r\n".toUTF8]
+
+/-- Walk chunk headers in `raw` and return each payload as `⟨raw, off, len⟩`. No payload copy. -/
+def decodeChunkedBodySources? (raw : ByteArray)
+    (maxBytes : Nat := maxHttpBodyBytes) : Option (Array LeanSys.Posix.ByteSlice) :=
+  (walkChunks raw maxBytes).map fun steps => (steps.toList.map (chunkSpan raw)).toArray
+
+/-- Header bytes plus one borrowed body span. The body is not copied, and the `Content-Length`
+    is read off the borrowed window (`body.len`) rather than off a materialized copy. -/
+def toWireBytesSource (r : HttpResponse) (body : LeanSys.Posix.ByteSlice) : Array LeanSys.Posix.WireSpan :=
+  let head :=
+    s!"HTTP/1.1 {r.status} {HttpResponse.reasonPhrase r.status}\r\n" ++
+    s!"Content-Type: {r.contentType}\r\n" ++
+    s!"Content-Length: {body.len}\r\n" ++
+    "Connection: close\r\n\r\n"
+  #[.bytes head.toUTF8, .slice body]
+
+/-- A well-formed borrowed window materializes to exactly `len` bytes. -/
+theorem byteSlice_size_toByteArray (body : LeanSys.Posix.ByteSlice)
+    (hfit : body.off + body.len ≤ body.ba.size) : body.toByteArray.size = body.len := by
+  unfold LeanSys.Posix.ByteSlice.toByteArray
+  split
+  · next h0 =>
+    simp only [Bool.and_eq_true, beq_iff_eq] at h0
+    omega
+  · simp only [ByteArray.size_extract]
+    omega
+
+theorem encodeHttpChunkSource_observable (payload : LeanSys.Posix.ByteSlice) :
+    LeanSys.Posix.flattenSpans (encodeHttpChunkSource payload) = encodeHttpChunk payload := by
+  unfold encodeHttpChunkSource LeanSys.Posix.flattenSpans encodeHttpChunk chunkHex
+  by_cases h0 : payload.len = 0
+  · simp [h0, LeanSys.Posix.WireSpan.toByteArray]
+  · simp [h0, LeanSys.Posix.WireSpan.toByteArray]
+
+/-- **Wave 1 observable obligation.** The borrowed serialiser is byte-identical to shipped
+    `HttpResponse.toWireBytes` on any in-bounds body window. The `hfit` hypothesis is what makes
+    `body.len` (the borrowed length, no copy) agree with `body.toByteArray.size` (what the
+    shipped owning encoder prints); see the Spec Brief `spec:relax-constraint` entry. -/
+theorem toWireBytesSource_observable (r : HttpResponse) (body : LeanSys.Posix.ByteSlice)
+    (hfit : body.off + body.len ≤ body.ba.size) :
+    LeanSys.Posix.flattenSpans (toWireBytesSource r body) =
+      HttpResponse.toWireBytes { r with body := body.toByteArray } := by
+  unfold toWireBytesSource LeanSys.Posix.flattenSpans HttpResponse.toWireBytes
+  simp [LeanSys.Posix.WireSpan.toByteArray, HttpResponse.reasonPhrase,
+    byteSlice_size_toByteArray body hfit]
+
+def HttpChunkSourceSpec (enc : LeanSys.Posix.ByteSlice → Array LeanSys.Posix.WireSpan) : Prop :=
+  ∀ chunk, LeanSys.Posix.flattenSpans (enc chunk) = encodeHttpChunk chunk
+
+def httpChunkSourceMutant (chunk : LeanSys.Posix.ByteSlice) : Array LeanSys.Posix.WireSpan :=
+  #[.bytes (ByteArray.empty.push 0 ++ encodeHttpChunk chunk)]
+
+theorem httpChunkSource_holds : HttpChunkSourceSpec encodeHttpChunkSource :=
+  fun _ => encodeHttpChunkSource_observable _
+
+theorem httpChunkSourceMutant_refuted : ¬ HttpChunkSourceSpec httpChunkSourceMutant := by
+  intro h
+  have hbad := h default
+  simp [HttpChunkSourceSpec, httpChunkSourceMutant, LeanSys.Posix.flattenSpans,
+    LeanSys.Posix.WireSpan.toByteArray, encodeHttpChunk] at hbad
+  have hne : ByteArray.empty.push 0 ++ "0\r\n\r\n".toUTF8 ≠ "0\r\n\r\n".toUTF8 := by
+    intro heq
+    have hsz := congrArg ByteArray.size heq
+    simp [ByteArray.size_append, ByteArray.size_push] at hsz
+  exact hne hbad
+
+theorem decodeChunkedBodySources?_observable (raw : ByteArray) (maxBytes : Nat) :
+    (decodeChunkedBodySources? raw maxBytes).map (fun spans => catSpans spans.toList) =
+      decodeChunkedBody? raw maxBytes := by
+  unfold decodeChunkedBodySources? decodeChunkedBody?
+  cases walkChunks raw maxBytes with
+  | none => rfl
+  | some steps => simp
 
 end LeanSys.Http

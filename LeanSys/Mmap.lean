@@ -204,6 +204,80 @@ def pop? (r : ShmRing) : IO (SysResult (Option ByteArray)) := do
                     | .error e => pure (.error e)
                     | .ok _ => pure (.ok (some payload))
 
+/-- Pure frame plan shared by `withPopSlice`: the tail cursor after consuming the `4 + msgLen`
+    frame that starts at `tail`, or `none` when the frame is not fully unread or the advanced
+    cursor fails `leansys_verify_ring_cursor`. This is the only place `withPopSlice` decides
+    whether a frame is consumed, so `popFrameTail?_eq` pins its tail handling. -/
+def popFrameTail? (head tail cap : UInt64) (msgLen : Nat) : Option UInt64 :=
+  if 4 + msgLen > (head - tail).toNat then none
+  else if verifyRingCursor head (tail + (4 + msgLen).toUInt64) cap 0 = 1 then
+    some (tail + (4 + msgLen).toUInt64)
+  else none
+
+/-- Pop one message and hand the payload bytes to `k` as `⟨buf, 0, len⟩`. The tail advances
+    exactly like `pop?`, and a payload that wraps the ring is read through the same two-read
+    `readCircularShared` path `pop?` uses, so `withPopSlice` can never report an empty ring
+    while a frame is still unread.
+    `ByteSlice` is `ByteArray`-backed, so the payload is one `mmapReadShared` copy of the frame
+    bytes: a genuinely zero-copy ring pop needs `MmapRegion.withPayloadView` / `BorrowedSlice`
+    and belongs to the Wave 2 C budget (Wave 1 adds `0` C LOC). -/
+def withPopSlice {α : Type} (r : ShmRing) (k : ByteSlice → IO α) :
+    IO (SysResult (Option α)) := do
+  withDirLock r.lockPath false fun _ => do
+    withFd r.path 5 fun fd => do
+      match ← readHeaderFd fd with
+      | .error e => pure (.error e)
+      | .ok (cap, head, tail) =>
+        if head == tail then
+          pure (.ok none)
+        else if verifyRingCursor head tail cap.toUInt64 0 != 1 then
+          pure (.error .einval)
+        else
+          let unreadLen := (head - tail).toNat
+          if unreadLen < 4 then
+            pure (.error .eio)
+          else
+            match ← readCircularShared fd cap.toNat tail 4 with
+            | .error e => pure (.error e)
+            | .ok lenBytes =>
+              let msgLen := (readUInt32LE lenBytes 0).toNat
+              match popFrameTail? head tail cap.toUInt64 msgLen with
+              | none => pure (.error .eio)
+              | some newTail =>
+                match ← readCircularShared fd cap.toNat (tail + 4) msgLen with
+                | .error e => pure (.error e)
+                | .ok payload =>
+                  match ← mmapWriteShared fd 0 (encodeHeader cap head newTail) with
+                  | .error e => pure (.error e)
+                  | .ok _ =>
+                    let v ← k { ba := payload, off := 0, len := payload.size }
+                    pure (.ok (some v))
+
+/-- `popFrameTail?` accepts exactly when the whole `4 + msgLen` frame is unread and the advanced
+    cursor still passes `leansys_verify_ring_cursor`; the accepted cursor is always
+    `tail + 4 + msgLen`. `withPopSlice` never advances the tail on any other path, and never
+    reports `.ok none` for a non-empty ring. -/
+theorem popFrameTail?_eq (head tail cap : UInt64) (msgLen : Nat) (n : UInt64) :
+    popFrameTail? head tail cap msgLen = some n ↔
+      4 + msgLen ≤ (head - tail).toNat ∧ n = tail + (4 + msgLen).toUInt64 ∧
+        verifyRingCursor head n cap 0 = 1 := by
+  unfold popFrameTail?
+  by_cases hframe : 4 + msgLen > (head - tail).toNat
+  · simp only [hframe, ↓reduceIte, reduceCtorEq, false_iff]
+    omega
+  · simp only [hframe, ↓reduceIte]
+    by_cases hcur : verifyRingCursor head (tail + (4 + msgLen).toUInt64) cap 0 = 1
+    · simp only [hcur, ↓reduceIte, Option.some.injEq]
+      constructor
+      · intro h
+        exact ⟨by omega, h.symm, by rw [← h]; exact hcur⟩
+      · rintro ⟨_, h, _⟩
+        exact h.symm
+    · simp only [hcur, ↓reduceIte, reduceCtorEq, false_iff]
+      rintro ⟨_, hn, hc⟩
+      rw [hn] at hc
+      exact hcur hc
+
 /-- Validate a shared-memory seqlock snapshot read across process restarts via `leansys_verify_mmap_seqlock`. -/
 @[inline]
 def validateSeqlockSnapshot (schemaVersion expectedVersion : UInt32)

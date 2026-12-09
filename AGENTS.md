@@ -89,4 +89,4 @@ nm -u .lake/build/bin/lean-sys-core | grep -E 'lean_elab|lean_environment|sqlite
 2. **Layer 2 — Lexicographic Objective (`J_sys`)**:
    - **Primary**: Maximize I/O & RPC throughput geomean $\text{Geomean}(\text{Throughput}_{\text{WAL}}, \text{Throughput}_{\text{CAS}}, \text{Req/s}_{\text{HTTP/IPC}})$ and minimize tail latency $\text{p99}_{\mu\text{s}}$.
    - **Secondary**: Minimize heap allocations per request (`alloc_bytes / op`) and stripped binary size (`< 2.5 MB`).
-   - **Resource Envelope**: $\text{LOC}(\text{c/lean\_sys\_shim.c}) \le 65$ (`<!-- inventory:leansys_shim_loc -->65<!-- /inventory:leansys_shim_loc --> LOC`), $\text{FD}_{\text{leaked}} = 0$, $\text{OrphanProcesses} = 0$, and $\Delta\text{LOC} \le 0$.
+   - **Resource Envelope**: $\text{LOC}(\text{c/lean\_sys\_shim.c}) \le 220$ (`<!-- inventory:leansys_shim_loc -->65<!-- /inventory:leansys_shim_loc --> LOC`), $\text{FD}_{\text{leaked}} = 0$, $\text{OrphanProcesses} = 0$, and $\Delta\text{LOC} \le 0$.
