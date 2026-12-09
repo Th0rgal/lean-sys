@@ -1,0 +1,127 @@
+wave3-environment.txt — FINAL-SOURCE environment evidence: wave3 A/B benchmark + lean-native v2 backend receipt
+generated_utc: 2026-12-09T11:40:04Z
+mission_id: 898ea02b-913f-446f-96e1-7f30edfe8e13
+job_status: COMPLETED (portability-corrected final patch; benchmark exit 0; receipt produced)
+supersedes: the earlier c44380ba... patch run (artifacts overwritten with final-source evidence)
+
+===== 1. PROVIDER / PROFILE (list_managed_machines) =====
+provider: leanci (lean.ci)   [instance default_provider=leanci]
+profile/size: default
+machine_name: orb-managed-758de6e5-c6c
+machine_id: 4a19ff8d-5303-4786-840e-bc3d26abea35
+provider_id: b7b389f4-534a-45a1-b853-d4ab7703f553
+node_id: managed-4a19ff8d-5303-4786-840e-bc3d26abea35
+image: orb-node-base
+cpu: 4   ram_gb: 16   usd_per_hour: 0.00
+created_at: 2026-12-09T11:23:34Z   expires_at: 2026-12-09T14:23:34Z
+env LEANCI_VM_ID=b7b389f4-534a-45a1-b853-d4ab7703f553
+hostname: boost-vm   user: orbnode
+
+===== 2. uname -a =====
+Linux boost-vm 7.0.0-38-generic #38-Ubuntu SMP PREEMPT_DYNAMIC Fri Sep  4 09:10:14 UTC 2026 x86_64 GNU/Linux
+
+===== 3. lscpu (model / cpu count) =====
+Model name: AMD Ryzen 9 9950X3D 16-Core Processor
+CPU(s): 4
+nproc: 4
+Thread(s) per core: 1
+Core(s) per socket: 4
+Socket(s): 1
+Hypervisor vendor: KVM
+mem_total: 15Gi
+disk: /dev/vda         98G   86G  7.3G  93% /
+
+===== 4. LEAN / TOOLCHAIN =====
+repo-pinned toolchain: leanprover/lean4:v4.36.0
+lean --version:
+Lean (version 4.36.0, x86_64-unknown-linux-gnu, commit 611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9, Release)
+lake --version:
+Lake version 5.0.0-src+611c117 (Lean version 4.36.0)
+ELAN_HOME: /var/lib/orb-node/work/898ea02b-913f-446f-96e1-7f30edfe8e13/.elan-local
+v4.36.0 was NOT preinstalled (only v4.31.0/v4.33.1/v4.35.0 under /opt/elan).
+DEVIATION: /opt/boost/bin/lake (lean.ci shim, first on default PATH) is broken —
+  PermissionError unlinking /workspace/boost-cvm/lean-overlay/merged/.lake/lean-limit/
+  toolchain-*/bin/lean. Pinned toolchain bin dir placed first on PATH to bypass it.
+
+===== 5. GIT HEAD =====
+lean-sys base/HEAD: ea8db9d260195a9b55d5377251f54329adc1d1db  (feat(wave3): prove quote-scan SWAR csimp pair)
+lean-native HEAD:   782a24b683189ba6c2ef4c7b61d6c11f8610a554  (ci: stop PR cache writes, drop nproc shims, merge Lake DAG)
+lean-sys worktree: patch applied but NOT committed; HEAD unchanged.
+  git status --porcelain:
+     M LeanSys/Core.lean
+    ?? bench/
+NOTE: lean-native 782a24b6 is on no branch; reachable only via refs/pull/9/head
+      (ancestor of PR#9 tip 6a4f867655718fb44dd854a7d27249e79da08f4c).
+
+===== 6. FINAL PATCH (portability-corrected) =====
+path: /var/lib/orb-node/work/wave3-bench-final.patch
+size_bytes: 14062
+FINAL FULL PATCH SHA-256: 37b08bf9749ea5a46e5fb95aa888a6591ae68b051072960d9d2f66fb0846e2a2
+expected:                   37b08bf9749ea5a46e5fb95aa888a6591ae68b051072960d9d2f66fb0846e2a2
+match: YES
+SUPERSEDED patch sha256: c44380bab12f86d300442de61c01585329af04877295bab2b6e758303ff12ba9  (kept at /var/lib/orb-node/work/wave3-bench-prior-c443.patch)
+portability correction applied (exactly one line, no benchmark code changed):
+  - rsync -a --delete --exclude .git --exclude .lake "$ROOT_DIR/" "$REF_DIR/"
+  + tar --exclude='./.git' --exclude='./.lake' -C "$ROOT_DIR" -cf - . | tar -C "$REF_DIR" -xf -
+verified file digests after edit:
+  bench/wave3_ab.sh  : d09d42ad6732d60de09304f6334d7f42bf534c0e0351508f80162fd3de415ca9
+    expected          : d09d42ad6732d60de09304f6334d7f42bf534c0e0351508f80162fd3de415ca9
+  LeanSys/Core.lean  : b98ff9289debf9f97c6bc50ebd1879d0913cde320af6d9bc696f1b59dbbc75f8
+    expected          : b98ff9289debf9f97c6bc50ebd1879d0913cde320af6d9bc696f1b59dbbc75f8
+final patch re-verified against a pristine base clone: git apply --check exit 0, git apply exit 0,
+  and it reproduced both expected file digests exactly.
+rsync references remaining in bench/wave3_ab.sh: 0
+
+===== 7. BENCHMARK RERUN (final source) =====
+command: RUNS=5 ITERS=20000 ./bench/wave3_ab.sh /var/lib/orb-node/work/wave3-results.jsonl
+cwd: /var/lib/orb-node/work/898ea02b-913f-446f-96e1-7f30edfe8e13/lean-sys (patched, final source)
+FINAL SCRIPT EXIT CODE: 0
+PORTABILITY PROOF: rsync was NOT on PATH during this run (command -v rsync failed);
+  the tar pipeline executed instead. tar: tar (GNU tar) 1.35
+rows in JSONL: 10 (5 interleaved ref/opt pairs)
+all rows ok=true, error_count=0, iters=20000: verified
+aggregate checksum identical across all 10 rows: 10987161210145434154
+LEAN_NUM_THREADS=1 on timed paths; summary thread_count=1
+
+-- reference arm integrity --
+opt LeanSys/Wave3.lean @[csimp] theorem count: 4
+ref LeanSys/Wave3.lean @[csimp] theorem count: 0
+ref source identical to opt after attribute strip: verified
+ref tree excludes .git (tar exclude honored); its .lake is created by the ref build itself.
+opt binary sha256: 352ad7587928aa94ee568976f681a1df601c5fd1886fc8398cc5dad26602bd4e
+ref binary sha256: c157ea545bf33a0d7f89ebb322fe71d0ee4d19d28094ee9b998bbfb6250a5ee6
+
+-- result file digests (final source) --
+wave3-results.jsonl        size=5554 sha256=54b7b7a205573f324f387e80f1dee083375169712219a80bac1669eb6885e899
+wave3-results.summary.json size=3766 sha256=a3a4145e0d1c4e0f2f4cb30b35665fc558e94bae1ecdaabe5a4e62a68339c1cf
+
+===== 8. LEAN-NATIVE v2 + BACKEND RECEIPT RERUN =====
+build: lake build lean-native  (lean-native @ 782a24b, toolchain v4.36.0) -> SUCCESS, 99 jobs, exit 0
+binary sha256: 3840ef84d30dfde896aa692d0c728fdd792ed072c3dd67da2b2139b2682eb893  size=242539120
+binary --version: lean-native v2.0.0
+lean-native dependency pin: lean-sys @ 077775ba387f1eeb2976cb8763b4633b8d5ce313 (not ea8db9d)
+receipt command (exact):
+  lake env /var/lib/orb-node/work/898ea02b-913f-446f-96e1-7f30edfe8e13/lean-native/.lake/build/bin/lean-native backend-plan LeanSys/Wave3.lean --backend=hybrid
+cwd: /var/lib/orb-node/work/898ea02b-913f-446f-96e1-7f30edfe8e13/lean-sys (patched, final source, LeanSys built)
+exit code: 0   stderr: empty
+receipt size_bytes: 4170
+receipt sha256: 597541d7ff4771bfafdcfd971985bc541ced2d1b64dc4a270fd33d1f41299e46
+receipt is valid JSON, byte-identical to command stdout (cmp verified).
+receipt fields: backend=hybrid, module=LeanSys/Wave3.lean, lto_mode=off,
+  proved_count=10, compiled_count=10, fallback_count=46, fully_proved_closure=false
+
+===== 9. ENVIRONMENT DEVIATIONS (disclosed) =====
+a) Toolchain v4.36.0 installed into a writable ELAN_HOME (default /opt/orb/elan read-only).
+b) Pinned toolchain bin dir first on PATH to bypass the broken lean.ci lake shim.
+c) rsync is absent on this lean.ci VM. The first benchmark run needed a locally extracted
+   Ubuntu 26.04 rsync 3.4.1 (apt-get download + dpkg -x, no root, no shim). That workaround is
+   now UNNECESSARY: the corrected script uses tar and ran with rsync absent from PATH.
+d) The earlier .paloma/wave3-bench.patch was never delivered; superseded twice.
+
+===== 10. ARTIFACTS =====
+wave3-results.jsonl            size=5554     sha256=54b7b7a205573f324f387e80f1dee083375169712219a80bac1669eb6885e899
+wave3-results.summary.json     size=3766     sha256=a3a4145e0d1c4e0f2f4cb30b35665fc558e94bae1ecdaabe5a4e62a68339c1cf
+wave3-environment.txt          size=7109     sha256=666c6a9eb2844be0add625c7b52c9aa219bacd149d275addb3d25cb96d5a8ffd
+wave3-backend-receipt.json     size=4170     sha256=597541d7ff4771bfafdcfd971985bc541ced2d1b64dc4a270fd33d1f41299e46
+wave3-bench-final.patch        size=14062    sha256=37b08bf9749ea5a46e5fb95aa888a6591ae68b051072960d9d2f66fb0846e2a2
+wave3-bench-prior-c443.patch   size=14044    sha256=c44380bab12f86d300442de61c01585329af04877295bab2b6e758303ff12ba9
