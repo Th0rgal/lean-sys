@@ -21,8 +21,8 @@ jobs:
         include:
           - label: before 59afe256
             turbo_lean: 59afe2567434a5fb02e42c3aad83d75003b61164
-          - label: after 2f2be6aa
-            turbo_lean: 2f2be6aa1bb43aa2e7814d5c8629caf7182157e4
+          - label: after eb7a18dd
+            turbo_lean: eb7a18dd57f555dafb599a0e54e79053426143c2
     env:
       TURBO_LEAN_NO_DAEMON: "1"
       TURBO_LEAN_TELEMETRY: "off"
