@@ -414,6 +414,141 @@ def putBatch (h : Handle) (entries : Array (String × ByteSlice)) (doSync : Bool
 def get? (h : Handle) (key : String) : Option ByteArray :=
   h.kv.get? key
 
+/-- Borrowed value lookup. A full-buffer entry is `⟨v, 0, v.size⟩` and is not extracted. -/
+def getSlice? (h : Handle) (key : String) : Option LeanSys.Posix.ByteSlice :=
+  (h.kv.get? key).map fun v => { ba := v, off := 0, len := v.size }
+
+/-- Bytes of a `ByteSource` window that already lives in a `ByteArray`. External pointers have none. -/
+private def heapWindow (src : LeanSys.Posix.ByteSource) : Option (ByteArray × Nat × Nat) :=
+  match src with
+  | .heap s =>
+    if s.off + s.len ≤ s.ba.size then some (s.ba, s.off, s.len) else none
+  | .borrowed _ => none
+
+/-- Decode a WAL frame whose payload is a window of `src`'s backing buffer. No `.extract` of the value.
+
+    **Documented limitation (`spec:relax-constraint`).** This decoder returns `none` for every
+    `.borrowed` source. The result type is a `LeanSys.Posix.ByteSlice`, which is `ByteArray`-backed,
+    so an external `(ptr, len)` window cannot be aliased into it without a copy; a borrowed WAL
+    decoder needs a `BorrowedSlice`-returning signature and a pointer-side `xxh64`, which is Wave 2
+    C-budget work. Callers on `mmap` / `io_uring` memory must materialize with
+    `ByteSource.toByteArray` first. Pinned by `decodeWalFrameSlicesAt_borrowed`. -/
+def decodeWalFrameSlicesAt (src : LeanSys.Posix.ByteSource) (offset : Nat) :
+    Option (String × LeanSys.Posix.ByteSlice × Nat) :=
+  match heapWindow src with
+  | none => none
+  | some (ba, base, win) =>
+    if base + offset + 20 ≤ ba.size then
+      match verifyFrameAt ba (base + offset) with
+      | none => none
+      | some (pOff, avail, keyLen) =>
+        if pOff + avail ≤ base + win then
+          match String.fromUTF8? (ba.extract (pOff + 4) (pOff + 4 + keyLen)) with
+          | none => none
+          | some key =>
+            some (key, { ba := ba, off := pOff + 4 + keyLen, len := avail - 4 - keyLen },
+              pOff + avail - base)
+        else none
+    else none
+
+/-- **The documented `.borrowed` limitation, pinned.** An external `(ptr, len)` source has no
+    `ByteArray` backing buffer, so the borrowed WAL decoder cannot alias it and returns `none`. -/
+theorem decodeWalFrameSlicesAt_borrowed (v : LeanSys.Posix.BorrowedSlice) (offset : Nat) :
+    decodeWalFrameSlicesAt (.borrowed v) offset = none := rfl
+
+theorem getSlice?_observable (h : Handle) (key : String) :
+    (getSlice? h key).map LeanSys.Posix.ByteSlice.toByteArray = get? h key := by
+  unfold getSlice? get?
+  cases h.kv.get? key with
+  | none => simp
+  | some v =>
+    simp [LeanSys.Posix.ByteSlice.toByteArray]
+
+/-- The explicit hypothesis carried by the borrowed WAL-frame equivalence: `src` is a full-buffer
+    heap window, i.e. `src.toByteArray` is `src`'s backing buffer itself. It is `False` for every
+    `.borrowed` source (see `decodeWalFrameSlicesAt_borrowed`), so the theorem does not claim
+    anything about external pointer memory. -/
+def coversAll (src : LeanSys.Posix.ByteSource) : Prop :=
+  match src with
+  | .heap s => s.off = 0 ∧ s.len = s.ba.size
+  | .borrowed _ => False
+
+def WalFrameSliceSpec
+    (dec : LeanSys.Posix.ByteSource → Nat → Option (String × LeanSys.Posix.ByteSlice × Nat)) : Prop :=
+  ∀ src off, coversAll src →
+    (dec src off).map (fun (k, s, n) => (k, s.toByteArray, n)) =
+      (decodeWalFrameAt src.toByteArray off).map (fun (k, sl, n) => (k, sl.toByteArray, n))
+
+/-- A short buffer is a torn frame, never a successful decode. -/
+def walFrameSliceMutant (src : LeanSys.Posix.ByteSource) (off : Nat) :
+    Option (String × LeanSys.Posix.ByteSlice × Nat) :=
+  if src.toByteArray.size < 20 then
+    some ("mutant", { ba := src.toByteArray, off := 0, len := src.toByteArray.size }, off)
+  else
+    (decodeWalFrameAt src.toByteArray off).map fun (k, sl, n) => (k, sl, n)
+
+theorem walFrameSlice_holds : WalFrameSliceSpec decodeWalFrameSlicesAt := by
+  intro src off hcover
+  cases src with
+  | borrowed _ => exact absurd hcover id
+  | heap s =>
+    rcases hcover with ⟨hoff, hlen⟩
+    cases s with
+    | mk ba off0 len =>
+    dsimp at hoff hlen
+    subst hoff
+    have hfit : len ≤ ba.size := by omega
+    have hwindow : heapWindow (.heap { ba := ba, off := 0, len := len }) = some (ba, 0, len) := by
+      simp [heapWindow, hfit]
+    subst hlen
+    have hsrc : LeanSys.Posix.ByteSource.toByteArray (.heap { ba := ba, off := 0, len := ba.size }) = ba := by
+      simp [LeanSys.Posix.ByteSource.toByteArray, LeanSys.Posix.ByteSlice.toByteArray]
+    by_cases hge : ba.size < off + 20
+    · have hnone : verifyFrameAt ba off = none := by simp [verifyFrameAt, hge]
+      simp [decodeWalFrameSlicesAt, hwindow, hsrc, decodeWalFrameAt, hnone]
+    · have hlong : off + 20 ≤ ba.size := by omega
+      cases hdec : verifyFrameAt ba off with
+      | none => simp [decodeWalFrameSlicesAt, hwindow, hsrc, decodeWalFrameAt, hdec, hlong]
+      | some frame =>
+        rcases frame with ⟨pOff, avail, keyLen⟩
+        have hin : pOff + avail ≤ ba.size := by
+          have hv := hdec
+          simp only [verifyFrameAt, hge, ite_false] at hv
+          split at hv
+          · simp at hv
+          · next hok =>
+            split at hv
+            · simp at hv
+            · next hkey =>
+              cases hv
+              have hmin : (readUInt32LE ba (off + 4)).toNat.min (ba.size - (off + 16))
+                  ≤ ba.size - (off + 16) := Nat.min_le_right _ _
+              omega
+        simp [decodeWalFrameSlicesAt, hwindow, hsrc, decodeWalFrameAt, hdec, hlong, hin]
+        cases String.fromUTF8? (ba.extract (pOff + 4) (pOff + 4 + keyLen)) with
+        | none => simp [LeanSys.Posix.ByteSlice.toByteArray]
+        | some key => simp [LeanSys.Posix.ByteSlice.toByteArray]
+
+theorem walFrameSliceMutant_refuted : ¬ WalFrameSliceSpec walFrameSliceMutant := by
+  intro h
+  let src := LeanSys.Posix.ByteSource.ofByteArray (ByteArray.mk #[0])
+  have hcover : coversAll src := by
+    simp [coversAll, src, LeanSys.Posix.ByteSource.ofByteArray, LeanSys.Posix.ByteSlice.ofByteArray]
+  have hbad := h src 0 hcover
+  have hshort : src.toByteArray.size < 20 := by
+    simp [src, LeanSys.Posix.ByteSource.ofByteArray, LeanSys.Posix.ByteSource.toByteArray,
+      LeanSys.Posix.ByteSlice.ofByteArray, LeanSys.Posix.ByteSlice.toByteArray, ByteArray.size]
+  have hnone : decodeWalFrameAt src.toByteArray 0 = none := by
+    simp [decodeWalFrameAt, verifyFrameAt, hshort]
+  simp [walFrameSliceMutant, hshort, hnone, src, LeanSys.Posix.ByteSlice.toByteArray] at hbad
+
+theorem decodeWalFrameSlicesAt_observable (src : LeanSys.Posix.ByteSource) (offset : Nat)
+    (hcover : coversAll src) :
+    (decodeWalFrameSlicesAt src offset).map
+        (fun (k, s, n) => (k, s.toByteArray, n))
+      = (decodeWalFrameAt src.toByteArray offset).map (fun (k, sl, n) => (k, sl.toByteArray, n)) :=
+  walFrameSlice_holds src offset hcover
+
 /-- Lookup a UTF-8 string value by `key`. -/
 @[inline]
 def getString? (h : Handle) (key : String) : Option String :=
