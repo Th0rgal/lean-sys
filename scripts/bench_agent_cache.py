@@ -68,7 +68,7 @@ def main():
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("TURBO_LEAN_", "LEANCI_CACHE_", "GH_", "GITHUB_", "LAKE_", "LEAN_PATH"))}
     env.update(TURBO_LEAN_NO_DAEMON="1", TURBO_LEAN_NO_AUTO_PULL="1",
-               TURBO_LEAN_EMIT_C="1", TURBO_LEAN_TELEMETRY="off",
+               TURBO_LEAN_EMIT_C="1", TURBO_LEAN_TELEMETRY="off", TURBO_LEAN_JOBS="2",
                LEAN_NUM_THREADS="1", LAKE_ARTIFACT_CACHE="false")
     with tempfile.TemporaryDirectory(prefix="lean-sys-cache-") as tmp:
         checkout = Path(tmp) / "project"
@@ -94,7 +94,7 @@ def main():
                     print(json.dumps(result, indent=2))
                     raise SystemExit("Exact public CAS restore with downloaded blobs required")
             build, build_s = timed_json(
-                [verifier, *opts, "build", *TARGETS, "--jobs", "2",
+                [verifier, *opts, "build", *TARGETS,
                  "--project-dir", ".", "--trust-domain", "untrusted"], checkout, env)
             result[arm] = {
                 "checkout_s": setup_s, "pull_s": pull_s, "build_s": build_s,
