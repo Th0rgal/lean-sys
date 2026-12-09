@@ -1,0 +1,93 @@
+# Temporary probe (do not merge): replays main's trusted cache producer and a PR's untrusted
+# consumer on one hosted runner, with no access to cas.lean.ci, and counts module cache hits.
+name: Cache key parity probe
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/cache-key-parity-probe.yml
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: probe (${{ matrix.label }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: before 59afe256
+            turbo_lean: 59afe2567434a5fb02e42c3aad83d75003b61164
+          - label: after 2f2be6aa
+            turbo_lean: 2f2be6aa1bb43aa2e7814d5c8629caf7182157e4
+    env:
+      TURBO_LEAN_NO_DAEMON: "1"
+      TURBO_LEAN_TELEMETRY: "off"
+      TURBO_LEAN_NO_AUTO_PULL: "1"
+      LAKE_ARTIFACT_CACHE: "false"
+      STAGE_ACTION: b5db2bf2d3f0855ab23ec9a8fecb1ab4fd7a4c98
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Lean, bubblewrap and clang
+        run: |
+          curl https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -sSf | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.elan/bin:$PATH"
+          elan toolchain install "$(cat lean-toolchain)"
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends bubblewrap clang
+          if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          git --version; cc --version | head -1; clang --version | head -1
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build turbo-lean ${{ matrix.turbo_lean }}
+        run: |
+          set -euo pipefail
+          SRC="$RUNNER_TEMP/turbo-lean-src"
+          git init -q "$SRC"
+          git -C "$SRC" fetch -q --depth 1 https://github.com/Th0rgal/turbo-lean.git "${{ matrix.turbo_lean }}"
+          git -C "$SRC" checkout -q FETCH_HEAD
+          (cd "$SRC/lean" && lake build LeanSys)
+          cargo build --release --locked --manifest-path "$SRC/Cargo.toml" --bin turbo-lean
+          mkdir -p "$RUNNER_TEMP/bin"
+          cp "$SRC/target/release/turbo-lean" "$RUNNER_TEMP/bin/turbo-lean"
+          git init -q "$RUNNER_TEMP/stage-action"
+          git -C "$RUNNER_TEMP/stage-action" fetch -q --depth 1 https://github.com/Th0rgal/turbo-lean.git "$STAGE_ACTION"
+          git -C "$RUNNER_TEMP/stage-action" checkout -q FETCH_HEAD
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Producer (trusted, gcc shim, as on main)
+        run: |
+          set -euo pipefail
+          export TURBO_LEAN_HOME="$RUNNER_TEMP/producer-home"
+          mkdir -p "$TURBO_LEAN_HOME" .lake/build/c .lake/build/lib
+          cc -I"$(lean --print-prefix)/include" -O3 -fPIC -c c/lean_sys_shim.c -o .lake/build/c/lean_sys_shim.o
+          ar rcs .lake/build/lib/liblean_sys_shim.a .lake/build/c/lean_sys_shim.o
+          turbo-lean build --project-dir . --trust-domain trusted
+          CACHE_PRODUCER="$RUNNER_TEMP/bin/turbo-lean" CACHE_PROJECT=. \
+            CACHE_TARGETS=$'LeanSys\nlean-sys-core' CACHE_STAGE="$RUNNER_TEMP/stage" \
+            python3 "$RUNNER_TEMP/stage-action/.github/actions/stage-cache-cones/stage.py"
+
+      - name: Consumers (untrusted, fresh store, same pack)
+        run: |
+          set -euo pipefail
+          for compiler in cc clang; do
+            git clean -qxdf
+            export TURBO_LEAN_HOME="$RUNNER_TEMP/consumer-$compiler"
+            rm -rf "$TURBO_LEAN_HOME"; mkdir -p "$TURBO_LEAN_HOME" .lake/build/c .lake/build/lib
+            turbo-lean --json import "$RUNNER_TEMP/stage/cache.tlpack" --trust-domain untrusted
+            "$compiler" -I"$(lean --print-prefix)/include" -O3 -fPIC -c c/lean_sys_shim.c -o .lake/build/c/lean_sys_shim.o
+            ar rcs .lake/build/lib/liblean_sys_shim.a .lake/build/c/lean_sys_shim.o
+            TURBO_LEAN_EMIT_C=1 turbo-lean build LeanSys:c +LeanSys.Core:c --project-dir . --trust-domain untrusted \
+              | tee "$RUNNER_TEMP/consumer-$compiler.log"
+            echo "RESULT ${{ matrix.label }} shim=$compiler: $(grep 'BUILT TARGET CONE' "$RUNNER_TEMP/consumer-$compiler.log")"
+          done
