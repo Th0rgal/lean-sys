@@ -973,4 +973,90 @@ def spawnProcessGroupWithCgroupAndLandlock (cmd : String) (args : Array String)
   | .ok pid => pure (.ok ⟨pid.toUInt32⟩)
   | .error e => pure (.error e)
 
+/-! ## Wave 2b — `AF_UNIX` peer-credential auth gate -/
+
+/-- Peer credential triple. `uid`/`gid` are portable; `pid?` is `none` on Darwin `LOCAL_PEERCRED`
+    (which yields only `{ uid, gid }`) and `some pid` on Linux `SO_PEERCRED` or Darwin `LOCAL_PEERPID`. -/
+structure PeerCred where
+  uid  : UInt32
+  gid  : UInt32
+  pid? : Option UInt32
+
+/-- **Bit-63-safe uid word.** A `UInt32` lives in bits 31–0; bit 63 stays 0, so
+    `decodePackedWord` never treats a uid (including Darwin `nobody = 4294967294`) as an error. -/
+def packUid32 (u : UInt32) : UInt64 := u.toUInt64
+
+/-- **Sorry-free:** every `UInt32` uid `0..0xFFFFFFFF` clears bit 63, so it roundtrips
+    through `decodePackedWord` as `.ok`. -/
+theorem packUid32_no_error_collision (u : UInt32) : (u.toUInt64 &&& ((1 : UInt64) <<< (63 : UInt64))) = 0 := by
+  refine UInt64.toNat_inj.mp ?_
+  rw [UInt64.toNat_and, UInt64.toNat_shiftLeft]
+  simp
+  apply Nat.eq_of_testBit_eq
+  intro i
+  have hmask : (2 ^ 63).testBit i = decide (63 = i) := Nat.testBit_two_pow (n := 63) (m := i)
+  rw [Nat.testBit_and, hmask, Nat.zero_testBit]
+  by_cases h : 63 = i
+  · subst h
+    simp
+    exact Nat.testBit_lt_two_pow (Nat.lt_trans (UInt32.toNat_lt u) (by decide : 2 ^ 32 < 2 ^ 63))
+  · simp [h]
+
+/-! ### Pinned v2 C leaf FFI surface (`bit 63` = error flag, one `UInt32` payload in bits 31–0) -/
+
+@[extern "leansys_unix_peercred_uid"]
+opaque c_unixPeercredUid (fd : UInt32) : IO UInt64
+
+@[extern "leansys_unix_peercred_pid"]
+opaque c_unixPeercredPid (fd : UInt32) : IO UInt64
+
+@[extern "leansys_mux_create"]
+opaque c_muxCreate (cap : UInt32) : IO UInt64
+
+@[extern "leansys_mux_ctl"]
+opaque c_muxCtl (mfd whatFd op : UInt32) (events : UInt64) : IO UInt64
+
+@[extern "leansys_mux_wait"]
+opaque c_muxWait (mfd : UInt32) (out : ByteArray) (maxEv : UInt32) (timeoutMs : UInt32) : IO UInt64
+
+@[extern "leansys_unix_socketpair"]
+opaque c_unixSocketpair (typ : UInt32) : IO UInt64
+
+@[extern "leansys_shutdown"]
+opaque c_shutdown (fd how : UInt32) : IO UInt64
+
+@[extern "leansys_pipe_cloexec"]
+opaque c_pipeCloexec : IO UInt64
+
+/-- Bit 32 of a pid word: `1` means the low 32 bits are `some pid`, `0` means `none`. -/
+def pidBit32 (w : UInt64) : Bool := (w &&& ((1 : UInt64) <<< (32 : UInt64))) != 0
+
+/-- Read peer credentials for a connected `AF_UNIX` fd via the two bit-63-safe leaves.
+    `decodePackedWord` turns bit 63 into `SysResult`. The uid word carries one `UInt32` in
+    bits 31–0. The pid word uses bit 32 as the `Option` tag. `gid` is not on this surface
+    (the gate keys only on `uid`). -/
+def peerCred (fd : Fd) : IO (SysResult PeerCred) := do
+  match decodePackedWord (← c_unixPeercredUid fd.raw) with
+  | .error e => pure (.error e)
+  | .ok uw =>
+    match decodePackedWord (← c_unixPeercredPid fd.raw) with
+    | .error e => pure (.error e)
+    | .ok pw =>
+      let pid? := if pidBit32 pw then some pw.toUInt32 else none
+      pure (.ok { uid := uw.toUInt32, gid := 0, pid? := pid? })
+
+/-- Auth gate: accept only if the peer uid matches the expected uid (**fail-closed** on read error). -/
+def peerUidAllowed (cred : SysResult PeerCred) (expectedUid : UInt32) : Bool :=
+  match cred with
+  | .ok c => c.uid == expectedUid
+  | .error _ => false
+
+/-- **Frozen target obligation (Wave 2b) — single `↔` uid gate.** Acceptance holds exactly when the
+    result is `.ok c` and `c.uid` equals the expected uid (fail-closed on `.error`). -/
+theorem uidGate_iff (cred : SysResult PeerCred) (u : UInt32) :
+    peerUidAllowed cred u = true ↔ ∃ c, cred = .ok c ∧ c.uid = u := by
+  cases cred with
+  | error e => simp [peerUidAllowed]
+  | ok c => simp [peerUidAllowed, beq_iff_eq]
+
 end LeanSys.Posix

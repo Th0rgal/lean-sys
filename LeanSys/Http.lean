@@ -1003,6 +1003,770 @@ def buildWebSocketUpgradeResponse? (req : HttpRequest) (protocol? : Option Strin
     "\r\n"
   ).toUTF8
 
+/-! ## Wave 2c — exact `Transfer-Encoding: chunked` decoder (R1 / R2 / R3) -/
+
+/-- The terminal chunk of a chunked body (`0\r\n\r\n`) as a byte list. -/
+private def chunkTerminator : List UInt8 := [48, 13, 10, 13, 10]
+
+/-- Split a byte list at the first CRLF, yielding the line before it and the remainder. -/
+private def splitCRLF : List UInt8 → Option (List UInt8 × List UInt8)
+  | [] => none
+  | c :: rest =>
+    if c = 13 then
+      match rest with
+      | 10 :: rest' => some ([], rest')
+      | _ => (splitCRLF rest).map fun p => (c :: p.1, p.2)
+    else
+      (splitCRLF rest).map fun p => (c :: p.1, p.2)
+
+/-- Left-to-right hexadecimal scan of a chunk-size line, stopping at a `;` chunk extension. -/
+private def parseHex (line : List UInt8) (acc : Nat) : Option Nat :=
+  match line with
+  | [] => some acc
+  | c :: cs =>
+    if c = 59 then some acc
+    else
+      match pctNib? c with
+      | some nib => parseHex cs (acc * 16 + nib.toNat)
+      | none => none
+
+/-- Strict chunked loop: consumes chunks until the terminal zero-size chunk, then requires the
+    remaining input to be exhausted exactly (no truncation, no trailing bytes). -/
+private def decodeChunks : Nat → List UInt8 → List UInt8 → Option (List UInt8)
+  | 0, _, _ => none
+  | fuel + 1, rest, acc =>
+    match splitCRLF rest with
+    | none => none
+    | some (line, rest') =>
+      if line.isEmpty then none
+      else
+        match parseHex line 0 with
+        | none => none
+        | some k =>
+          if k = 0 then
+            match rest' with
+            | 13 :: 10 :: [] => some acc
+            | _ => none
+          else
+            match rest'.drop k with
+            | 13 :: 10 :: rest'' => decodeChunks fuel rest'' (acc ++ rest'.take k)
+            | _ => none
+
+/-- Exact chunked-body decoder (zero-copy target). Unlike shipped `decodeChunkedBody?`
+    (`LeanSys/Http.lean:852-894`), which returns at the terminator, this returns `none` on
+    truncation and on any trailing byte after the final empty line. -/
+def decodeChunkedExact? (raw : LeanSys.Posix.ByteSlice) : Option ByteArray :=
+  let ba := raw.toByteArray
+  (decodeChunks (ba.data.toList.length + 1) ba.data.toList []).map List.toByteArray
+
+/-! ### Model of the encoder's hexadecimal size line -/
+
+/-- The byte `encodeHttpChunk` emits for the low nibble of `n`. -/
+private def hexByte (n : Nat) : UInt8 := "0123456789abcdef".toUTF8.get! (n &&& 15)
+
+/-- Exact model of the encoder's hex-loop state `(n, rev)`. -/
+private def hexLoopState (n : Nat) (rev : List UInt8) : Nat × List UInt8 :=
+  match n with
+  | 0 => (0, rev)
+  | n + 1 => hexLoopState ((n + 1) >>> 4) (hexByte (n + 1) :: rev)
+  termination_by n
+  decreasing_by
+    rw [Nat.shiftRight_eq_div_pow]
+    exact Nat.div_lt_self (by omega) (by decide)
+
+/-- The loop body elaborated inside `encodeHttpChunk`. -/
+private def hexLoopBody (u : Unit) (s : Nat × List UInt8) : Id (ForInStep (Nat × List UInt8)) :=
+  let _ := u
+  if s.1 > 0 then ForInStep.yield (s.1 >>> 4, hexByte s.1 :: s.2) else ForInStep.done s
+
+/-- One-step unfolding of a `while` loop over `Lean.Loop` in the `Id` monad. -/
+private theorem forIn_loop_step {β : Type} (b : β) (f : Unit → β → Id (ForInStep β)) :
+    ForIn.forIn (m := Id) (ρ := Lean.Loop) (α := Unit) Lean.Loop.mk b f =
+      match f () b with
+      | ForInStep.done v => v
+      | ForInStep.yield v => ForIn.forIn (m := Id) Lean.Loop.mk v f := by
+  exact Lean.Loop.forIn_eq_of_monadTail
+
+private theorem forIn_hexLoop (n : Nat) (rev : List UInt8) :
+    ForIn.forIn (m := Id) (ρ := Lean.Loop) (α := Unit) Lean.Loop.mk (n, rev) hexLoopBody
+      = hexLoopState n rev := by
+  induction n using Nat.strongRecOn generalizing rev with
+  | ind n ih =>
+    rw [forIn_loop_step]
+    cases n with
+    | zero => simp [hexLoopBody, hexLoopState]
+    | succ k =>
+      have hk : (k + 1) >>> 4 < k + 1 := by
+        rw [Nat.shiftRight_eq_div_pow]
+        exact Nat.div_lt_self (by omega) (by decide)
+      simp only [hexLoopBody, show k + 1 > 0 from by omega, ite_true]
+      rw [ih ((k + 1) >>> 4) hk (hexByte (k + 1) :: rev)]
+      rw [hexLoopState]
+
+/-- Bytes `encodeHttpChunk` can emit on a size line: `'0'..'9'` and `'a'..'f'`. -/
+private abbrev isEncoderHexByte (c : UInt8) : Prop :=
+  c = 48 ∨ c = 49 ∨ c = 50 ∨ c = 51 ∨ c = 52 ∨ c = 53 ∨ c = 54 ∨ c = 55 ∨ c = 56 ∨ c = 57 ∨
+  c = 97 ∨ c = 98 ∨ c = 99 ∨ c = 100 ∨ c = 101 ∨ c = 102
+
+private theorem hexByte_isEncoderHexByte (n : Nat) : isEncoderHexByte (hexByte n) := by
+  unfold hexByte
+  have hk : n &&& 15 < 16 := by
+    have hand : n &&& 15 = n % 16 := Nat.and_two_pow_sub_one_eq_mod n 4
+    rw [hand]
+    exact Nat.mod_lt n (by decide)
+  generalize n &&& 15 = k at hk ⊢
+  match k with
+  | 0 => decide
+  | 1 => decide
+  | 2 => decide
+  | 3 => decide
+  | 4 => decide
+  | 5 => decide
+  | 6 => decide
+  | 7 => decide
+  | 8 => decide
+  | 9 => decide
+  | 10 => decide
+  | 11 => decide
+  | 12 => decide
+  | 13 => decide
+  | 14 => decide
+  | 15 => decide
+  | k + 16 => omega
+
+/-- Total nibble value of a byte, matching `pctNib?`. -/
+private def nibVal (c : UInt8) : Nat :=
+  match pctNib? c with
+  | some v => v.toNat
+  | none => 0
+
+private theorem nibVal_hexByte (n : Nat) : nibVal (hexByte n) = n &&& 15 := by
+  unfold hexByte nibVal
+  have hk : n &&& 15 < 16 := by
+    have hand : n &&& 15 = n % 16 := Nat.and_two_pow_sub_one_eq_mod n 4
+    rw [hand]
+    exact Nat.mod_lt n (by decide)
+  generalize n &&& 15 = k at hk ⊢
+  match k with
+  | 0 => decide
+  | 1 => decide
+  | 2 => decide
+  | 3 => decide
+  | 4 => decide
+  | 5 => decide
+  | 6 => decide
+  | 7 => decide
+  | 8 => decide
+  | 9 => decide
+  | 10 => decide
+  | 11 => decide
+  | 12 => decide
+  | 13 => decide
+  | 14 => decide
+  | 15 => decide
+  | k + 16 => omega
+
+private theorem parseHex_cons_hex (c : UInt8) (cs : List UInt8) (acc : Nat)
+    (h : isEncoderHexByte c) :
+    parseHex (c :: cs) acc = parseHex cs (acc * 16 + nibVal c) := by
+  rcases h with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  all_goals simp [parseHex, nibVal, pctNib?]
+
+/-- Accumulator form of a hex-digit list's value (mirrors `parseHex`'s left-to-right scan). -/
+private def hexValAux (acc : Nat) : List UInt8 → Nat
+  | [] => acc
+  | c :: cs => hexValAux (acc * 16 + nibVal c) cs
+
+private theorem hexValAux_eq (acc : Nat) (l : List UInt8) :
+    hexValAux acc l = acc * 16 ^ l.length + hexValAux 0 l := by
+  induction l generalizing acc with
+  | nil => simp [hexValAux]
+  | cons c cs ih =>
+    simp only [hexValAux, List.length_cons, Nat.pow_succ, Nat.zero_mul, Nat.zero_add]
+    rw [ih (acc * 16 + nibVal c), ih (nibVal c)]
+    simp only [Nat.add_mul, Nat.mul_assoc]
+    rw [Nat.mul_comm 16 (16 ^ cs.length)]
+    omega
+
+private theorem parseHex_eq_some (l : List UInt8) (acc : Nat)
+    (h : ∀ c ∈ l, isEncoderHexByte c) :
+    parseHex l acc = some (hexValAux acc l) := by
+  induction l generalizing acc with
+  | nil => simp [parseHex, hexValAux]
+  | cons c cs ih =>
+    rw [parseHex_cons_hex c cs acc (h c (List.mem_cons_self ..))]
+    exact ih (acc * 16 + nibVal c) (fun x hx => h x (List.mem_cons_of_mem c hx))
+
+private theorem mod_div_mul16 (m X : Nat) : m % 16 * X + (m / 16) * (X * 16) = m * X := by
+  have h : m % 16 + 16 * (m / 16) = m := by
+    have := Nat.mod_add_div m 16
+    omega
+  calc m % 16 * X + (m / 16) * (X * 16)
+      = m % 16 * X + (m / 16) * X * 16 := by rw [Nat.mul_assoc]
+    _ = m % 16 * X + ((m / 16) * 16) * X := by rw [Nat.mul_right_comm (m / 16) X 16]
+    _ = (m % 16 + (m / 16) * 16) * X := by rw [← Nat.add_mul]
+    _ = (m % 16 + 16 * (m / 16)) * X := by rw [Nat.mul_comm (m / 16) 16]
+    _ = m * X := by rw [h]
+
+private theorem hexLoopState_val (n : Nat) (rev : List UInt8) :
+    hexValAux 0 (hexLoopState n rev).2 = hexValAux 0 rev + n * 16 ^ rev.length := by
+  induction n using Nat.strongRecOn generalizing rev with
+  | ind n ih =>
+    cases n with
+    | zero => simp [hexLoopState]
+    | succ k =>
+      have hk : (k + 1) >>> 4 < k + 1 := by
+        rw [Nat.shiftRight_eq_div_pow]; exact Nat.div_lt_self (by omega) (by decide)
+      rw [hexLoopState]
+      rw [ih ((k + 1) >>> 4) hk (hexByte (k + 1) :: rev)]
+      simp only [hexValAux, List.length_cons, Nat.pow_succ, Nat.zero_mul, Nat.zero_add]
+      rw [hexValAux_eq (nibVal (hexByte (k + 1))) rev, nibVal_hexByte]
+      have hand : (k + 1) &&& 15 = (k + 1) % 16 := Nat.and_two_pow_sub_one_eq_mod (k + 1) 4
+      have hsr : (k + 1) >>> 4 = (k + 1) / 16 := by rw [Nat.shiftRight_eq_div_pow]
+      rw [hand, hsr]
+      have harith := mod_div_mul16 (k + 1) (16 ^ rev.length)
+      omega
+
+private theorem hexLoopState_range (n : Nat) (rev : List UInt8)
+    (h : ∀ c ∈ rev, isEncoderHexByte c) :
+    ∀ c ∈ (hexLoopState n rev).2, isEncoderHexByte c := by
+  induction n using Nat.strongRecOn generalizing rev with
+  | ind n ih =>
+    cases n with
+    | zero => simpa [hexLoopState] using h
+    | succ k =>
+      have hk : (k + 1) >>> 4 < k + 1 := by
+        rw [Nat.shiftRight_eq_div_pow]; exact Nat.div_lt_self (by omega) (by decide)
+      rw [hexLoopState]
+      exact ih ((k + 1) >>> 4) hk (hexByte (k + 1) :: rev)
+        (fun x hx => by
+          rcases List.mem_cons.mp hx with rfl | hx'
+          · exact hexByte_isEncoderHexByte (k + 1)
+          · exact h x hx')
+
+/-- The encoder's size line parses back to the chunk length. -/
+private theorem parseHex_hexLoopState (n : Nat) (rev : List UInt8)
+    (h : ∀ c ∈ rev, isEncoderHexByte c) :
+    parseHex (hexLoopState n rev).2 0 = some (hexValAux 0 rev + n * 16 ^ rev.length) := by
+  rw [parseHex_eq_some _ 0 (hexLoopState_range n rev h), hexLoopState_val]
+
+private theorem hexLoopState_nil_ne_nil (n : Nat) (hn : n ≠ 0) : (hexLoopState n []).2 ≠ [] := by
+  intro heq
+  have hv := hexLoopState_val n []
+  rw [heq] at hv
+  simp [hexValAux] at hv
+  omega
+
+/-- Shape of `encodeHttpChunk` on a non-empty slice: the hex size line, the payload, and CRLF. -/
+private theorem encodeHttpChunk_eq (chunk : ByteSlice) (h : chunk.len ≠ 0) :
+    encodeHttpChunk chunk =
+      (String.fromUTF8! (ByteArray.mk ((hexLoopState chunk.len []).2.toArray)) ++ "\r\n").toUTF8
+        ++ chunk.toByteArray ++ "\r\n".toUTF8 := by
+  unfold encodeHttpChunk
+  split
+  · rename_i h0
+    simp at h0
+    exact absurd h0 h
+  · dsimp only []
+    change (String.fromUTF8! (ByteArray.mk
+              ((ForIn.forIn (m := Id) (ρ := Lean.Loop) (α := Unit) Lean.Loop.mk
+                (chunk.len, ([] : List UInt8)) hexLoopBody).2.toArray)) ++ "\r\n").toUTF8
+            ++ chunk.toByteArray ++ "\r\n".toUTF8 = _
+    rw [forIn_hexLoop]
+
+/-- `ByteArray.mk l.toArray` and `List.toByteArray l` are the same array. -/
+private theorem byteArray_mk_toArray (l : List UInt8) :
+    ByteArray.mk l.toArray = l.toByteArray :=
+  ByteArray.ext (List.data_toByteArray (l := l)).symm
+
+/-- Every single encoder hex byte is a valid one-byte UTF-8 sequence. -/
+private theorem isValidUTF8_singleton_hex (c : UInt8) (h : isEncoderHexByte c) :
+    ([c] : List UInt8).toByteArray.IsValidUTF8 := by
+  unfold isEncoderHexByte at h
+  rcases h with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+          | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  all_goals decide
+
+/-- A list of encoder hex bytes is valid UTF-8. -/
+private theorem isValidUTF8_toByteArray_hex (l : List UInt8)
+    (h : ∀ c ∈ l, isEncoderHexByte c) : l.toByteArray.IsValidUTF8 := by
+  induction l with
+  | nil => simp [List.toByteArray_nil, ByteArray.isValidUTF8_empty]
+  | cons c cs ih =>
+    rw [← List.singleton_append, List.toByteArray_append]
+    exact ByteArray.IsValidUTF8.append
+      (isValidUTF8_singleton_hex c (h c List.mem_cons_self))
+      (ih (fun x hx => h x (List.mem_cons_of_mem c hx)))
+
+/-- `String.fromUTF8!` on a valid byte array round-trips. -/
+private theorem toUTF8_fromUTF8_bang (a : ByteArray) (hv : a.IsValidUTF8) :
+    (String.fromUTF8! a).toUTF8 = a := by
+  simp [String.fromUTF8!, hv]
+
+/-- The encoder's hex string, decoded back, is exactly the reversed byte list. -/
+private theorem hexStr_toUTF8 (_n : Nat) (rev : List UInt8)
+    (h : ∀ c ∈ rev, isEncoderHexByte c) :
+    (String.fromUTF8! (ByteArray.mk rev.toArray)).toByteArray = rev.toByteArray := by
+  rw [byteArray_mk_toArray]
+  exact toUTF8_fromUTF8_bang _ (isValidUTF8_toByteArray_hex rev h)
+
+/-- `ByteSlice.ofByteArray` is the identity on `toByteArray`. -/
+private theorem toByteArray_ofByteArray (ba : ByteArray) :
+    (LeanSys.Posix.ByteSlice.ofByteArray ba).toByteArray = ba := by
+  simp [LeanSys.Posix.ByteSlice.ofByteArray, LeanSys.Posix.ByteSlice.toByteArray]
+
+/-- Encode a complete chunked body. `encodeHttpChunk` of an empty slice already emits the
+    terminal `0\r\n\r\n`, so an empty body is that terminator once — never doubled. -/
+def encodeChunked (body : ByteArray) : ByteArray :=
+  if body.isEmpty then encodeHttpChunk (LeanSys.Posix.ByteSlice.ofByteArray ByteArray.empty)
+  else encodeHttpChunk (LeanSys.Posix.ByteSlice.ofByteArray body) ++ encodeHttpChunk (LeanSys.Posix.ByteSlice.ofByteArray ByteArray.empty)
+
+#eval encodeChunked ByteArray.empty == "0\r\n\r\n".toUTF8
+
+/-! ### List-level characterization of `encodeChunked` -/
+
+private theorem toList_data_toByteArray (l : List UInt8) : l.toByteArray.data.toList = l := by
+  rw [List.data_toByteArray]
+
+private theorem crlf_data_toList : ("\r\n".toByteArray).data.toList = [13, 10] := by decide
+
+private theorem terminator_data_toList : ("0\r\n\r\n".toByteArray).data.toList = chunkTerminator := by
+  decide
+
+private theorem emptyChunk_eq :
+    encodeHttpChunk (LeanSys.Posix.ByteSlice.ofByteArray ByteArray.empty) = "0\r\n\r\n".toUTF8 := by
+  decide
+
+/-- List-level model of `encodeChunked`. -/
+private def encList (b : List UInt8) : List UInt8 :=
+  if b = [] then chunkTerminator
+  else (hexLoopState b.length []).2 ++ 13 :: 10 :: (b ++ 13 :: 10 :: chunkTerminator)
+
+private theorem size_eq_zero_of_data_toList_nil (body : ByteArray)
+    (hb : body.data.toList = []) : body.size = 0 := by
+  have h1 : body.size = body.data.toList.length := by simp
+  rw [hb] at h1
+  exact h1.trans (by simp)
+
+private theorem size_ne_zero_of_data_toList_ne_nil (body : ByteArray)
+    (hb : body.data.toList ≠ []) : body.size ≠ 0 := by
+  intro h0
+  have h1 : body.size = body.data.toList.length := by simp
+  rw [h0] at h1
+  exact hb (List.eq_nil_of_length_eq_zero h1.symm)
+
+private theorem encodeChunked_data_toList_empty (body : ByteArray)
+    (hb : body.data.toList = []) : (encodeChunked body).data.toList = chunkTerminator := by
+  have hbe : body = ByteArray.empty :=
+    ByteArray.size_eq_zero_iff.mp (size_eq_zero_of_data_toList_nil body hb)
+  subst hbe
+  unfold encodeChunked
+  have hie : (ByteArray.empty : ByteArray).isEmpty = true := by decide
+  rw [hie]
+  simp only [↓reduceIte]
+  rw [emptyChunk_eq]
+  simp only [String.toUTF8_eq_toByteArray, terminator_data_toList]
+
+private theorem encodeChunked_data_toList_nonempty (body : ByteArray)
+    (hb : body.data.toList ≠ []) :
+    (encodeChunked body).data.toList =
+      (hexLoopState body.data.toList.length []).2 ++
+        13 :: 10 :: (body.data.toList ++ 13 :: 10 :: chunkTerminator) := by
+  have hsz : body.size ≠ 0 := size_ne_zero_of_data_toList_ne_nil body hb
+  unfold encodeChunked
+  have hie : body.isEmpty = false := by simp [ByteArray.isEmpty, hsz]
+  simp only [hie, Bool.false_eq_true, ↓reduceIte]
+  rw [encodeHttpChunk_eq (LeanSys.Posix.ByteSlice.ofByteArray body) hsz]
+  rw [toByteArray_ofByteArray, emptyChunk_eq]
+  have hlen : (LeanSys.Posix.ByteSlice.ofByteArray body).len = body.size := rfl
+  rw [hlen]
+  simp only [ByteArray.toList_data_append, String.toUTF8_eq_toByteArray, String.toByteArray_append]
+  rw [hexStr_toUTF8 body.size (hexLoopState body.size []).2
+        (hexLoopState_range body.size [] (by simp))]
+  rw [toList_data_toByteArray, crlf_data_toList, terminator_data_toList]
+  simp only [List.append_assoc, List.cons_append, List.nil_append]
+  rfl
+
+private theorem encodeChunked_data_toList (body : ByteArray) :
+    (encodeChunked body).data.toList = encList body.data.toList := by
+  unfold encList
+  by_cases hb : body.data.toList = []
+  · simp only [hb, ↓reduceIte]; exact encodeChunked_data_toList_empty body hb
+  · simp only [hb, ↓reduceIte]; exact encodeChunked_data_toList_nonempty body hb
+
+/-! ### `splitCRLF` reasoning -/
+
+private theorem splitCRLF_cons_ne13 (c : UInt8) (rest : List UInt8) (h : c ≠ 13) :
+    splitCRLF (c :: rest) = (splitCRLF rest).map (fun p => (c :: p.1, p.2)) := by
+  simp [splitCRLF, h]
+
+private theorem splitCRLF_eq_none_of_no13 (l : List UInt8) (h : ∀ c ∈ l, c ≠ 13) :
+    splitCRLF l = none := by
+  induction l with
+  | nil => rfl
+  | cons c cs ih =>
+    rw [splitCRLF_cons_ne13 c cs (h c List.mem_cons_self),
+        ih (fun x hx => h x (List.mem_cons_of_mem c hx))]
+    rfl
+
+private theorem splitCRLF_append_13_none (l : List UInt8) (h : ∀ c ∈ l, c ≠ 13) :
+    splitCRLF (l ++ [13]) = none := by
+  induction l with
+  | nil => rfl
+  | cons c cs ih =>
+    rw [List.cons_append, splitCRLF_cons_ne13 c (cs ++ [13]) (h c List.mem_cons_self),
+        ih (fun x hx => h x (List.mem_cons_of_mem c hx))]
+    rfl
+
+private theorem splitCRLF_append_crlf (l rest : List UInt8) (h : ∀ c ∈ l, c ≠ 13) :
+    splitCRLF (l ++ 13 :: 10 :: rest) = some (l, rest) := by
+  induction l with
+  | nil => rfl
+  | cons c cs ih =>
+    rw [List.cons_append, splitCRLF_cons_ne13 c (cs ++ 13 :: 10 :: rest) (h c List.mem_cons_self),
+        ih (fun x hx => h x (List.mem_cons_of_mem c hx))]
+    rfl
+
+
+/-! ### `decodeChunks` reasoning -/
+
+/-- The list shape of `encodeChunked` for a non-empty body. -/
+private def encShape (b : List UInt8) : List UInt8 :=
+  (hexLoopState b.length []).2 ++ 13 :: 10 :: (b ++ 13 :: 10 :: chunkTerminator)
+
+private theorem decodeChunks_step (fuel : Nat) (rest acc : List UInt8) :
+    decodeChunks (fuel + 1) rest acc =
+      match splitCRLF rest with
+      | none => none
+      | some (line, rest') =>
+        if line.isEmpty then none
+        else
+          match parseHex line 0 with
+          | none => none
+          | some k =>
+            if k = 0 then
+              match rest' with
+              | 13 :: 10 :: [] => some acc
+              | _ => none
+            else
+              match rest'.drop k with
+              | 13 :: 10 :: rest'' => decodeChunks fuel rest'' (acc ++ rest'.take k)
+              | _ => none := by
+  cases fuel <;> rfl
+
+private theorem decodeChunks_terminator_take (fuel : Nat) (acc : List UInt8) :
+    ∀ j, j < 5 → decodeChunks fuel (chunkTerminator.take j) acc = none := by
+  intro j hj
+  by_cases h0 : j = 0
+  · subst h0; cases fuel <;> rfl
+  by_cases h1 : j = 1
+  · subst h1; cases fuel <;> rfl
+  by_cases h2 : j = 2
+  · subst h2; cases fuel <;> rfl
+  by_cases h3 : j = 3
+  · subst h3; cases fuel <;> rfl
+  by_cases h4 : j = 4
+  · subst h4; cases fuel <;> rfl
+  omega
+
+private theorem decodeChunks_terminator (fuel : Nat) (acc : List UInt8) (hf : fuel ≥ 1) :
+    decodeChunks fuel chunkTerminator acc = some acc := by
+  cases fuel with
+  | zero => omega
+  | succ f => rfl
+
+private theorem decodeChunks_terminator_append (fuel : Nat) (acc : List UInt8)
+    (t : List UInt8) (ht : t ≠ []) :
+    decodeChunks fuel (chunkTerminator ++ t) acc = none := by
+  cases fuel with
+  | zero => rfl
+  | succ f =>
+    cases t with
+    | nil => exact absurd rfl ht
+    | cons a as => rfl
+
+/-- Shared facts about the encoder's hex size line. -/
+private theorem hexLine_no13 (b : List UInt8) :
+    ∀ c ∈ (hexLoopState b.length []).2, c ≠ 13 := by
+  intro c hc
+  have hh := hexLoopState_range b.length [] (by simp) c hc
+  rcases hh with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  all_goals decide
+
+private theorem hexLine_parse (b : List UInt8) :
+    parseHex (hexLoopState b.length []).2 0 = some b.length := by
+  have h := parseHex_hexLoopState b.length [] (by simp)
+  simpa [hexValAux] using h
+
+private theorem hexLine_ne_nil (b : List UInt8) (hb : b ≠ []) :
+    (hexLoopState b.length []).2 ≠ [] :=
+  hexLoopState_nil_ne_nil b.length (by simp [hb])
+
+private theorem body_len_ne_zero (b : List UInt8) (hb : b ≠ []) : b.length ≠ 0 := by
+  simp [hb]
+
+private theorem splitCRLF_encShape (b : List UInt8) :
+    splitCRLF (encShape b) = some ((hexLoopState b.length []).2, b ++ 13 :: 10 :: chunkTerminator) :=
+  splitCRLF_append_crlf (hexLoopState b.length []).2 (b ++ 13 :: 10 :: chunkTerminator)
+    (hexLine_no13 b)
+
+private theorem splitCRLF_encShape_append (b t : List UInt8) :
+    splitCRLF (encShape b ++ t)
+      = some ((hexLoopState b.length []).2, (b ++ 13 :: 10 :: chunkTerminator) ++ t) := by
+  unfold encShape
+  rw [List.append_assoc]
+  simp only [List.cons_append]
+  exact splitCRLF_append_crlf (hexLoopState b.length []).2
+    ((b ++ 13 :: 10 :: chunkTerminator) ++ t) (hexLine_no13 b)
+
+private theorem encList_length (b : List UInt8) (hb : b ≠ []) :
+    (encList b).length = (hexLoopState b.length []).2.length + b.length + 9 := by
+  have h : encList b = encShape b := by simp only [encList, hb, ↓reduceIte, encShape]
+  rw [h]
+  simp only [encShape, List.length_append, List.length_cons, List.length_nil, chunkTerminator]
+  omega
+
+/-- **R1 core.** A non-empty encoding decodes back to the body. -/
+private theorem decodeChunks_enc_nonempty (b : List UInt8) (hb : b ≠ [])
+    (fuel : Nat) (acc : List UInt8) (hf : fuel ≥ 2) :
+    decodeChunks fuel (encShape b) acc = some (acc ++ b) := by
+  obtain ⟨f, rfl⟩ : ∃ f, fuel = f + 1 + 1 := ⟨fuel - 2, by omega⟩
+  rw [decodeChunks_step (f + 1)]
+  rw [splitCRLF_encShape b]
+  simp only [List.isEmpty_eq_false_iff.mpr (hexLine_ne_nil b hb), Bool.false_eq_true, ↓reduceIte]
+  rw [hexLine_parse b]
+  simp only [body_len_ne_zero b hb, ↓reduceIte]
+  have hd : (b ++ 13 :: 10 :: chunkTerminator).drop b.length = 13 :: 10 :: chunkTerminator :=
+    List.drop_left (l₁ := b) (l₂ := 13 :: 10 :: chunkTerminator)
+  have htk : (b ++ 13 :: 10 :: chunkTerminator).take b.length = b :=
+    List.take_left (l₁ := b) (l₂ := 13 :: 10 :: chunkTerminator)
+  rw [hd, htk]
+  exact decodeChunks_terminator (f + 1) (acc ++ b) (by omega)
+
+private theorem decodeChunks_enc (b : List UInt8)
+    (fuel : Nat) (acc : List UInt8) (hf : fuel ≥ 2) :
+    decodeChunks fuel (encList b) acc = some (acc ++ b) := by
+  by_cases hb : b = []
+  · subst hb
+    simp only [encList, ↓reduceIte, List.append_nil]
+    exact decodeChunks_terminator fuel acc (by omega)
+  · have h : encList b = encShape b := by simp only [encList, hb, ↓reduceIte, encShape]
+    rw [h]
+    exact decodeChunks_enc_nonempty b hb fuel acc hf
+
+/-- **R3 core.** Any non-empty suffix after a valid encoding yields `none`. -/
+private theorem decodeChunks_enc_append_none_nonempty (b : List UInt8) (hb : b ≠ [])
+    (t : List UInt8) (ht : t ≠ []) (fuel : Nat) (acc : List UInt8) (hf : fuel ≥ 2) :
+    decodeChunks fuel (encShape b ++ t) acc = none := by
+  obtain ⟨f, rfl⟩ : ∃ f, fuel = f + 1 + 1 := ⟨fuel - 2, by omega⟩
+  rw [decodeChunks_step (f + 1)]
+  rw [splitCRLF_encShape_append b t]
+  simp only [List.isEmpty_eq_false_iff.mpr (hexLine_ne_nil b hb), Bool.false_eq_true, ↓reduceIte]
+  rw [hexLine_parse b]
+  simp only [body_len_ne_zero b hb, ↓reduceIte]
+  have hd : ((b ++ 13 :: 10 :: chunkTerminator) ++ t).drop b.length
+      = (13 :: 10 :: chunkTerminator) ++ t := by
+    rw [List.append_assoc]
+    exact List.drop_left (l₁ := b) (l₂ := (13 :: 10 :: chunkTerminator) ++ t)
+  have htk : ((b ++ 13 :: 10 :: chunkTerminator) ++ t).take b.length = b := by
+    rw [List.append_assoc]
+    exact List.take_left (l₁ := b) (l₂ := (13 :: 10 :: chunkTerminator) ++ t)
+  rw [hd, htk]
+  exact decodeChunks_terminator_append (f + 1) (acc ++ b) t ht
+
+private theorem decodeChunks_enc_append_none (b t : List UInt8) (ht : t ≠ [])
+    (fuel : Nat) (acc : List UInt8) (hf : fuel ≥ 2) :
+    decodeChunks fuel (encList b ++ t) acc = none := by
+  by_cases hb : b = []
+  · subst hb
+    simp only [encList, ↓reduceIte]
+    exact decodeChunks_terminator_append fuel acc t ht
+  · have h : encList b = encShape b := by simp only [encList, hb, ↓reduceIte, encShape]
+    rw [h]
+    exact decodeChunks_enc_append_none_nonempty b hb t ht fuel acc hf
+
+/-- **R2 core.** Every proper prefix of a non-empty encoding yields `none`. -/
+private theorem decodeChunks_enc_prefix_none_nonempty (b : List UInt8) (hb : b ≠ [])
+    (fuel : Nat) (acc : List UInt8) (hf : fuel ≥ 1)
+    (n : Nat) (hn : n < (encList b).length) :
+    decodeChunks fuel ((encList b).take n) acc = none := by
+  have henc : encList b = encShape b := by simp only [encList, hb, ↓reduceIte, encShape]
+  rw [henc] at hn ⊢
+  have hlen : (encShape b).length = (hexLoopState b.length []).2.length + b.length + 9 := by
+    simp only [encShape, List.length_append, List.length_cons, List.length_nil, chunkTerminator]
+    omega
+  have hn' : n < (hexLoopState b.length []).2.length + b.length + 9 := by omega
+  by_cases hn1 : n ≤ (hexLoopState b.length []).2.length
+  · have htake : (encShape b).take n = (hexLoopState b.length []).2.take n := by
+      simp only [encShape]
+      exact List.take_append_of_le_length
+        (l₁ := (hexLoopState b.length []).2)
+        (l₂ := 13 :: 10 :: (b ++ 13 :: 10 :: chunkTerminator)) hn1
+    rw [htake]
+    cases fuel with
+    | zero => omega
+    | succ f =>
+      rw [decodeChunks_step f]
+      rw [splitCRLF_eq_none_of_no13 _ (fun c hc => hexLine_no13 b c (List.mem_of_mem_take hc))]
+  · have htake : (encShape b).take n =
+        (hexLoopState b.length []).2 ++
+          (13 :: 10 :: (b ++ 13 :: 10 :: chunkTerminator)).take
+            (n - (hexLoopState b.length []).2.length) := by
+      simp only [encShape]
+      rw [List.take_append (l₁ := (hexLoopState b.length []).2)
+            (l₂ := 13 :: 10 :: (b ++ 13 :: 10 :: chunkTerminator))]
+      rw [List.take_of_length_le (by omega)]
+    rw [htake]
+    by_cases hk : n - (hexLoopState b.length []).2.length = 1
+    · have h1 : (13 :: 10 :: (b ++ 13 :: 10 :: chunkTerminator)).take
+          (n - (hexLoopState b.length []).2.length) = [13] := by rw [hk]; rfl
+      rw [h1]
+      cases fuel with
+      | zero => omega
+      | succ f =>
+        rw [decodeChunks_step f]
+        rw [splitCRLF_append_13_none _ (hexLine_no13 b)]
+    · obtain ⟨k', hk'⟩ : ∃ k', n - (hexLoopState b.length []).2.length = k' + 2 :=
+        ⟨n - (hexLoopState b.length []).2.length - 2, by omega⟩
+      have hk2 : k' < b.length + 7 := by omega
+      have h2 : (13 :: 10 :: (b ++ 13 :: 10 :: chunkTerminator)).take
+          (n - (hexLoopState b.length []).2.length) =
+          13 :: 10 :: (b ++ 13 :: 10 :: chunkTerminator).take k' := by
+        rw [hk']; simp only [List.take_succ_cons]
+      rw [h2]
+      cases fuel with
+      | zero => omega
+      | succ f =>
+        rw [decodeChunks_step f]
+        have hs : splitCRLF ((hexLoopState b.length []).2 ++
+            13 :: 10 :: (b ++ 13 :: 10 :: chunkTerminator).take k')
+            = some ((hexLoopState b.length []).2, (b ++ 13 :: 10 :: chunkTerminator).take k') :=
+          splitCRLF_append_crlf (hexLoopState b.length []).2
+            ((b ++ 13 :: 10 :: chunkTerminator).take k') (hexLine_no13 b)
+        rw [hs]
+        simp only [List.isEmpty_eq_false_iff.mpr (hexLine_ne_nil b hb), Bool.false_eq_true,
+          ↓reduceIte]
+        rw [hexLine_parse b]
+        simp only [body_len_ne_zero b hb, ↓reduceIte]
+        by_cases h3 : k' ≤ b.length
+        · have hd : ((b ++ 13 :: 10 :: chunkTerminator).take k').drop b.length = [] := by
+            rw [List.take_append_of_le_length (l₁ := b)
+                  (l₂ := 13 :: 10 :: chunkTerminator) h3]
+            exact List.drop_of_length_le
+              (by rw [List.length_take]; exact Nat.min_le_right _ _)
+          rw [hd]
+        · have hd : ((b ++ 13 :: 10 :: chunkTerminator).take k').drop b.length
+              = (13 :: 10 :: chunkTerminator).take (k' - b.length) := by
+            rw [List.take_append (l₁ := b) (l₂ := 13 :: 10 :: chunkTerminator)]
+            rw [List.take_of_length_le (by omega)]
+            exact List.drop_left (l₁ := b)
+              (l₂ := (13 :: 10 :: chunkTerminator).take (k' - b.length))
+          rw [hd]
+          by_cases hj : k' - b.length = 1
+          · rw [hj]; rfl
+          · obtain ⟨j', hj'⟩ : ∃ j', k' - b.length = j' + 2 := ⟨k' - b.length - 2, by omega⟩
+            rw [hj']
+            simp only [List.take_succ_cons]
+            exact decodeChunks_terminator_take f _ j' (by omega)
+
+private theorem decodeChunks_enc_prefix_none (b : List UInt8)
+    (fuel : Nat) (acc : List UInt8) (hf : fuel ≥ 1)
+    (n : Nat) (hn : n < (encList b).length) :
+    decodeChunks fuel ((encList b).take n) acc = none := by
+  by_cases hb : b = []
+  · subst hb
+    have hlen : (encList []).length = 5 := by decide
+    simp only [encList, ↓reduceIte]
+    exact decodeChunks_terminator_take fuel acc n (by omega)
+  · exact decodeChunks_enc_prefix_none_nonempty b hb fuel acc hf n hn
+
+
+/-! ### Public Wave 2c theorems -/
+
+private theorem toList_data_extract_zero (ba : ByteArray) (n : Nat) :
+    (ba.extract 0 n).data.toList = ba.data.toList.take n := by
+  rw [ByteArray.data_extract, Array.toList_extract]
+  simp [List.extract_eq_take_drop]
+
+private theorem encList_length_five : (encList []).length = 5 := by decide
+
+/-- **R1 — valid roundtrip.** A well-formed encoding decodes back to the body. -/
+theorem decodeChunkedExact?_roundtrip (body : ByteArray) :
+    decodeChunkedExact? (LeanSys.Posix.ByteSlice.ofByteArray (encodeChunked body)) = some body := by
+  unfold decodeChunkedExact?
+  dsimp only []
+  rw [toByteArray_ofByteArray, encodeChunked_data_toList]
+  have hfuel : (encList body.data.toList).length + 1 ≥ 2 := by
+    by_cases hb : body.data.toList = []
+    · rw [hb]; have := encList_length_five; omega
+    · have := encList_length body.data.toList hb; omega
+  rw [decodeChunks_enc body.data.toList ((encList body.data.toList).length + 1) [] hfuel]
+  simp only [List.nil_append, Option.map_some]
+  exact congrArg some (byteArray_mk_toArray body.data.toList).symm
+
+/-- **R2 — truncation.** Dropping any positive suffix yields `none`. -/
+theorem decodeChunkedExact?_truncation (body : ByteArray) (n : Nat)
+    (h : n < (encodeChunked body).size) :
+    decodeChunkedExact? (LeanSys.Posix.ByteSlice.ofByteArray ((encodeChunked body).extract 0 n)) = none := by
+  unfold decodeChunkedExact?
+  dsimp only []
+  rw [toByteArray_ofByteArray, toList_data_extract_zero, encodeChunked_data_toList]
+  have hsz : (encodeChunked body).size = (encList body.data.toList).length := by
+    have h1 : (encodeChunked body).size = (encodeChunked body).data.toList.length := by simp
+    rw [h1, encodeChunked_data_toList]
+  have hn : n < (encList body.data.toList).length := by omega
+  have hfuel : ((encList body.data.toList).take n).length + 1 ≥ 1 := by omega
+  rw [decodeChunks_enc_prefix_none body.data.toList
+        (((encList body.data.toList).take n).length + 1) [] hfuel n hn]
+  rfl
+
+/-- **R3 — no trailing-byte smuggling.** Any non-empty suffix after a valid encoding yields `none`. -/
+theorem decodeChunkedExact?_no_trailing (body trailing : ByteArray) (h : trailing.size > 0) :
+    decodeChunkedExact?
+        (LeanSys.Posix.ByteSlice.ofByteArray (encodeChunked body ++ trailing)) = none := by
+  unfold decodeChunkedExact?
+  dsimp only []
+  rw [toByteArray_ofByteArray, ByteArray.toList_data_append, encodeChunked_data_toList]
+  have ht : trailing.data.toList ≠ [] := by
+    intro h0
+    have h1 : trailing.size = 0 := by
+      have h2 : trailing.size = trailing.data.toList.length := by simp
+      rw [h0] at h2
+      exact h2.trans (by simp)
+    omega
+  have hfuel : (encList body.data.toList ++ trailing.data.toList).length + 1 ≥ 2 := by
+    by_cases hb : body.data.toList = []
+    · rw [hb]
+      simp only [List.length_append]
+      have := encList_length_five
+      omega
+    · have := encList_length body.data.toList hb
+      simp only [List.length_append]
+      omega
+  rw [decodeChunks_enc_append_none body.data.toList trailing.data.toList ht
+        ((encList body.data.toList ++ trailing.data.toList).length + 1) [] hfuel]
+  rfl
+
+/-- Explicit Wave 2c chunked-exact specification (R1 ∧ R2 ∧ R3). -/
+def ChunkedExactSpec (dec : LeanSys.Posix.ByteSlice → Option ByteArray) : Prop :=
+  (∀ body, dec (LeanSys.Posix.ByteSlice.ofByteArray (encodeChunked body)) = some body) ∧
+  (∀ body n, n < (encodeChunked body).size →
+    dec (LeanSys.Posix.ByteSlice.ofByteArray ((encodeChunked body).extract 0 n)) = none) ∧
+  (∀ body trailing, trailing.size > 0 →
+    dec (LeanSys.Posix.ByteSlice.ofByteArray (encodeChunked body ++ trailing)) = none)
+
+/-- Concrete mutant: ignores the input and always returns the empty body, so a trailing
+    suffix is accepted. This is the smuggling failure mode shipped `decodeChunkedBody?`
+    (`LeanSys/Http.lean:883-889`) exhibits by returning at the terminator. -/
+def trailingBytesSmugglingMutant (_raw : LeanSys.Posix.ByteSlice) : Option ByteArray :=
+  let _ := _raw
+  some ByteArray.empty
+
+theorem trailingBytesSmugglingMutant_refuted : ¬ ChunkedExactSpec trailingBytesSmugglingMutant := by
+  intro hspec
+  have hR3 := hspec.2.2 ByteArray.empty (ByteArray.empty.push 88) (by decide)
+  simp [trailingBytesSmugglingMutant] at hR3
+
 private def chunkHex (n0 : Nat) : ByteArray :=
   let hexChars := "0123456789abcdef".toUTF8
   let hexStr : String := Id.run do

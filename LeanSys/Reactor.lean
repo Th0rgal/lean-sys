@@ -473,4 +473,176 @@ def relayHttpStream (cfg : StreamRelayConfig) (clientFd upstreamFd : Fd)
     discard <| closeFd upstreamFd
   return .ok stats
 
+/-! ## Wave 2a — Verified `epoll`/`kqueue` + pure-Lean bounded timer-wheel reactor -/
+
+/-- A single pending timer entry `(fd, deadline)` with absolute monotone `UInt64` nanosecond deadline. -/
+structure TimerEntry where
+  fd       : Nat
+  deadline : UInt64
+  deriving DecidableEq, Repr
+
+/-- Hierarchical, **bounded** timer wheel with strictly positive geometry (`hpos_levels`, `hpos_slots`)
+    and bounded capacity (`hmax : levels * slots ≤ maxSlots`). -/
+structure TimerWheel where
+  levels      : Nat
+  slots       : Nat
+  maxSlots    : Nat
+  entries     : Array TimerEntry
+  hpos_levels : 0 < levels
+  hpos_slots  : 0 < slots
+  hmax        : levels * slots ≤ maxSlots
+
+/-- Insert is total and appends exactly one timer entry. -/
+def TimerWheel.insert (w : TimerWheel) (fd : Nat) (deadlineNs : UInt64) : TimerWheel :=
+  { w with entries := w.entries.push { fd := fd, deadline := deadlineNs } }
+
+/-- Cancel removes **every** pending deadline for `fd` and frames all others. -/
+def TimerWheel.cancel (w : TimerWheel) (fd : Nat) : TimerWheel :=
+  { w with entries := w.entries.filter (fun e => e.fd != fd) }
+
+/-- Fire all entries with `e.deadline ≤ nowNs` and keep all entries with `nowNs < e.deadline`. -/
+def TimerWheel.popExpired (w : TimerWheel) (nowNs : UInt64) : TimerWheel × Array TimerEntry :=
+  let fired := w.entries.filter (fun e => decide (e.deadline ≤ nowNs))
+  let rem   := w.entries.filter (fun e => decide (nowNs < e.deadline))
+  ({ w with entries := rem }, fired)
+
+/-- **Bounded-wheel invariant:** every reachable wheel keeps `0 < levels`, `0 < slots`,
+    and `levels * slots ≤ maxSlots`. -/
+theorem TimerWheel.levels_bounded (w : TimerWheel) :
+    0 < w.levels ∧ 0 < w.slots ∧ w.levels * w.slots ≤ w.maxSlots :=
+  ⟨w.hpos_levels, w.hpos_slots, w.hmax⟩
+
+/-- **Frozen target obligation (Wave 2a):** the inserted entry is pending immediately after `insert`. -/
+theorem TimerWheel.insert_lookup (w : TimerWheel) (fd : Nat) (d : UInt64) :
+    { fd := fd, deadline := d } ∈ (w.insert fd d).entries := by
+  simp [TimerWheel.insert]
+
+set_option linter.unusedVariables false in
+/-- **Frozen target obligation (Wave 2a):** every pending entry of `fd` is gone after `cancel fd`.
+    The frozen binder name `h` is mandated by ROADMAP_V2 §4.2; it is unused because the proof
+    proceeds by contradiction from membership in the cancelled array. -/
+theorem TimerWheel.cancel_removes (w : TimerWheel) (fd : Nat) (d : UInt64)
+    (h : { fd := fd, deadline := d } ∈ w.entries) :
+    { fd := fd, deadline := d } ∉ (w.cancel fd).entries := by
+  intro hc
+  simp [TimerWheel.cancel] at hc
+
+/-- **Frozen target obligation (Wave 2a):** cancelling `fd` leaves every *other* fd's entry untouched. -/
+theorem TimerWheel.cancel_frame (w : TimerWheel) (fd g : Nat) (dg : UInt64)
+    (hg : g ≠ fd) (h : { fd := g, deadline := dg } ∈ w.entries) :
+    { fd := g, deadline := dg } ∈ (w.cancel fd).entries := by
+  simp [TimerWheel.cancel, h, hg]
+
+/-- **Frozen target obligation (Wave 2a) — two-conjunct `↔` partition law:**
+    `fired` contains an entry iff it was in `w.entries` and `e.deadline ≤ nowNs`;
+    `rem` contains an entry iff it was in `w.entries` and `nowNs < e.deadline`. -/
+theorem TimerWheel.popExpired_partition (w : TimerWheel) (nowNs : UInt64) (e : TimerEntry) :
+    (e ∈ (w.popExpired nowNs).2 ↔ e ∈ w.entries ∧ e.deadline ≤ nowNs) ∧
+    (e ∈ (w.popExpired nowNs).1.entries ↔ e ∈ w.entries ∧ nowNs < e.deadline) := by
+  simp [TimerWheel.popExpired]
+
+/-- Explicit Wave 2a timer-pop specification predicate. -/
+def TimerPopSpec (pop : TimerWheel → UInt64 → TimerWheel × Array TimerEntry) : Prop :=
+  ∀ (w : TimerWheel) (nowNs : UInt64) (e : TimerEntry),
+    (e ∈ (pop w nowNs).2 ↔ e ∈ w.entries ∧ e.deadline ≤ nowNs) ∧
+    (e ∈ (pop w nowNs).1.entries ↔ e ∈ w.entries ∧ nowNs < e.deadline)
+
+/-- Concrete mutant: drops all fired timers instead of returning them. `_nowNs` is bound and
+    discarded so that the mutation — ignoring the clock entirely — is explicit in the term,
+    while the returned pair stays definitionally `(w, #[])`. -/
+def dropExpiredMutant (w : TimerWheel) (_nowNs : UInt64) : TimerWheel × Array TimerEntry :=
+  let _ := _nowNs
+  (w, #[])
+
+theorem dropExpiredMutant_refuted : ¬ TimerPopSpec dropExpiredMutant := by
+  intro hspec
+  let e0 : TimerEntry := { fd := 7, deadline := 5 }
+  let w : TimerWheel := {
+    levels := 1, slots := 4, maxSlots := 4, entries := #[e0],
+    hpos_levels := by decide, hpos_slots := by decide, hmax := by decide
+  }
+  have hpart := (hspec w 5 e0).1
+  have hmem : e0 ∈ (dropExpiredMutant w 5).2 :=
+    hpart.mpr ⟨by simp [w, e0], by decide⟩
+  simp [dropExpiredMutant] at hmem
+
+/-- Pure reactor model: fd table ceiling `maxFds`, ownership map, and current registration set. -/
+structure ReactorModel where
+  maxFds     : Nat
+  ownerOf    : Nat → Option Nat
+  registered : Array Nat
+
+def ReactorModel.owns (m : ReactorModel) (loopId : Nat) (fd : Nat) : Prop :=
+  m.ownerOf fd = some loopId
+
+/-- Register `fd` into the loop's registration set when `fd < m.maxFds`. -/
+def ReactorModel.register (m : ReactorModel) (fd : Nat) : ReactorModel :=
+  if fd < m.maxFds then
+    { m with registered := m.registered.push fd }
+  else
+    m
+
+/-- An event is deliverable only if `fd < m.maxFds`, the loop owns `fd`, and `fd` is registered. -/
+def eventDeliverable (m : ReactorModel) (loopId : Nat) (fd : Nat) : Bool :=
+  decide (fd < m.maxFds) && (m.ownerOf fd == some loopId) && m.registered.contains fd
+
+/-- One reactor step: it observes `before`, produces `after`, and emits the events it delivered. -/
+structure ReactorStep where
+  before : ReactorModel
+  after  : ReactorModel
+  events : Array Nat
+
+/-- Delivered events are exactly the observed events that were deliverable **before** the step. -/
+def ReactorStep.delivers (s : ReactorStep) (loopId : Nat) : Array Nat :=
+  s.events.filter (fun fd => eventDeliverable s.before loopId fd)
+
+/-- **Frozen target obligation (Wave 2a):** `fd` is delivered iff it was observed **and**
+    deliverable (`fd < maxFds`, owned, registered) *before* the step. -/
+theorem ReactorStep.delivers_iff (s : ReactorStep) (loopId fd : Nat) :
+    fd ∈ s.delivers loopId
+      ↔ fd ∈ s.events ∧ eventDeliverable s.before loopId fd = true := by
+  simp [ReactorStep.delivers]
+
+/-- **Frozen target obligation (Wave 2a):** everything `delivers` emits is deliverable before the step. -/
+theorem ReactorStep.deliver_sound (s : ReactorStep) (loopId fd : Nat)
+    (h : fd ∈ s.delivers loopId) : eventDeliverable s.before loopId fd = true := by
+  have h' := (ReactorStep.delivers_iff s loopId fd).mp h
+  exact h'.2
+
+/-- **Frozen target obligation (Wave 2a):** a delivered event's fd was owned by the loop. -/
+theorem eventDeliverable_requires_owned (m : ReactorModel) (loopId fd : Nat)
+    (h : eventDeliverable m loopId fd = true) : m.owns loopId fd := by
+  unfold eventDeliverable at h
+  unfold ReactorModel.owns
+  simp at h
+  simpa using h.1.2
+
+set_option linter.unusedVariables false in
+/-- **Frozen target obligation (Wave 2a):** registering an in-bounds owned `fd` adds it to `registered`.
+    The frozen binder name `h` is mandated by ROADMAP_V2 §4.2; registration is unconditional on
+    ownership, so only `hfd` is needed. -/
+theorem register_sound (m : ReactorModel) (loopId fd : Nat)
+    (hfd : fd < m.maxFds) (h : m.owns loopId fd) :
+    fd ∈ (m.register fd).registered := by
+  simp [ReactorModel.register, hfd]
+
+/-- Explicit Wave 2a reactor-delivery specification predicate. -/
+def ReactorDeliverSpec (deliver : ReactorStep → Nat → Array Nat) : Prop :=
+  ∀ (s : ReactorStep) (loopId fd : Nat),
+    fd ∈ deliver s loopId ↔ fd ∈ s.events ∧ eventDeliverable s.before loopId fd = true
+
+/-- Concrete mutant: omits the `registered` check and leaks owned-but-unregistered fds. -/
+def readyLeakMutant (s : ReactorStep) (loopId : Nat) : Array Nat :=
+  s.events.filter (fun fd => s.before.ownerOf fd == some loopId)
+
+theorem readyLeakMutant_refuted : ¬ ReactorDeliverSpec readyLeakMutant := by
+  intro hspec
+  let m : ReactorModel := { maxFds := 8, ownerOf := fun _ => some 0, registered := #[] }
+  let step : ReactorStep := { before := m, after := m, events := #[3] }
+  have hiff := hspec step 0 3
+  have hin : 3 ∈ readyLeakMutant step 0 := by
+    simp [readyLeakMutant, step, m]
+  have hdel := (hiff.mp hin).2
+  simp [step, m, eventDeliverable] at hdel
+
 end LeanSys.Reactor

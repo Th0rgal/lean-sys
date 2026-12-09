@@ -63,3 +63,41 @@ LEAN_EXPORT lean_obj_res leansys_spawn_group(b_lean_obj_arg cmd, b_lean_obj_arg 
 LEAN_EXPORT lean_obj_res leansys_kill_wait_group(uint32_t pid, uint32_t sig, uint8_t nohang) { int st = (sig > 0 && pid > 1 ? kill(-(pid_t)pid, (int)sig) : 0, 0); pid_t r = waitpid((pid_t)pid, &st, nohang ? WNOHANG : 0); return R(r <= 0 ? r : ((int64_t)r << 16) | (WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st))); } LEAN_EXPORT lean_obj_res leansys_net_accept_poll(uint32_t lfd, uint32_t timeout_ms, uint8_t poll_only) { struct pollfd p = { .fd = (int)lfd, .events = POLLIN }; int r = poll(&p, 1, (int)timeout_ms); return R(r <= 0 ? (r == 0 ? (errno = EAGAIN, -1) : -1) : (poll_only ? (p.revents & POLLIN ? 1 : 0) : ls_accept((int)lfd))); }
 LEAN_EXPORT lean_obj_res leansys_net_listen(b_lean_obj_arg host, uint16_t port, uint32_t backlog) { const char *h = lean_string_cstr(host); size_t hl = lean_string_size(host) - 1; int ux = !port && *h == 47, fd = ux && !leansys_verify_unix_path_bounds(hl, strlen(h) == hl) ? (errno = EINVAL, -1) : socket(ux ? AF_UNIX : AF_INET, LS_STREAM_FLAGS, 0), one = 1; struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(port) }; struct sockaddr_un u = { .sun_family = AF_UNIX }; socklen_t al = ux ? (memcpy(u.sun_path, h, hl < sizeof(u.sun_path) ? hl : 0), (socklen_t)sizeof(u)) : (socklen_t)sizeof(a);
     return (fd < 0 || !LS_SOCKET_READY(fd) || (!ux && (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)), inet_pton(AF_INET, h, &a.sin_addr) != 1 ? (errno = EINVAL, 1) : 0)) || (backlog == 0 ? connect(fd, ux ? (struct sockaddr *)&u : (struct sockaddr *)&a, al) : (bind(fd, ux ? (struct sockaddr *)&u : (struct sockaddr *)&a, al) < 0 || listen(fd, (int)backlog) < 0 ? -1 : 0)) < 0) ? R(fd < 0 ? -1 : fail_close(fd, -1, NULL)) : ((!ux && backlog ? getsockname(fd, (struct sockaddr *)&a, &al) : 0), R(backlog == 0 ? fd : (((int64_t)(ux ? 0 : ntohs(a.sin_port)) << 32) | (uint32_t)fd))); }
+/* ---- Wave 2: epoll/kqueue mux + AF_UNIX peer-cred leaves (leaf POSIX wrappers only; no parsing, no alloc) ---- */
+#ifdef __APPLE__
+#include <sys/event.h>
+static inline int64_t ls_mux_new(void) { return kqueue(); }
+static inline int64_t ls_mux_ctl(int m, int w, int o, uint64_t e) { struct kevent k; EV_SET(&k, (uintptr_t)w, (e & 2) ? EVFILT_WRITE : EVFILT_READ, (o == 3 ? EV_DELETE : EV_ADD) | EV_CLOEXEC, 0, 0, (void *)(uintptr_t)w); return kevent(m, &k, 1, NULL, 0, NULL) < 0 ? -1 : 0; }
+static inline int64_t ls_mux_wait(int m, uint32_t *out, int n, int t) { struct kevent ks[64]; int i, r = n < 64 ? n : 64; if ((r = kevent(m, NULL, 0, ks, r, &(struct timespec){ .tv_sec = t / 1000, .tv_nsec = (long)(t % 1000) * 1000000L })) < 0) return -1; for (i = 0; i < r; i++) { out[i * 2] = (uint32_t)ks[i].ident; out[i * 2 + 1] = (ks[i].filter == EVFILT_WRITE ? 2u : 1u); } return r; }
+#else
+#include <sys/epoll.h>
+static inline int64_t ls_mux_new(void) { return epoll_create1(EPOLL_CLOEXEC); }
+static inline int64_t ls_mux_ctl(int m, int w, int o, uint64_t e) { struct epoll_event v = { .events = (uint32_t)e, .data.fd = w }; return epoll_ctl(m, o == 1 ? EPOLL_CTL_ADD : (o == 2 ? EPOLL_CTL_MOD : EPOLL_CTL_DEL), w, &v); }
+static inline int64_t ls_mux_wait(int m, uint32_t *out, int n, int t) { struct epoll_event es[64]; int i, r = n < 64 ? n : 64; if ((r = epoll_wait(m, es, r, t)) < 0) return -1; for (i = 0; i < r; i++) { out[i * 2] = (uint32_t)es[i].data.fd; out[i * 2 + 1] = es[i].events; } return r; }
+#endif
+LEAN_EXPORT lean_obj_res leansys_mux_create(uint32_t cap) { (void)cap; return R(ls_mux_new()); }
+LEAN_EXPORT lean_obj_res leansys_mux_ctl(uint32_t mfd, uint32_t whatFd, uint32_t op, uint64_t events) { return R(ls_mux_ctl((int)mfd, (int)whatFd, (int)op, events)); }
+LEAN_EXPORT lean_obj_res leansys_mux_wait(uint32_t mfd, b_lean_obj_arg out, uint32_t maxEv, uint32_t timeoutMs) { size_t sz = lean_sarray_size(out); uint32_t cap = maxEv < 64 ? maxEv : 64; if (!leansys_verify_slice_bounds(0, (uint64_t)cap * 8u, (uint64_t)sz)) { errno = EINVAL; return R(-1); } return R(ls_mux_wait((int)mfd, (uint32_t *)lean_sarray_cptr(out), (int)cap, (int)timeoutMs)); }
+LEAN_EXPORT lean_obj_res leansys_unix_peercred_uid(uint32_t fd) {
+#ifdef __APPLE__
+    struct xucred c; socklen_t l = sizeof(c); return R(getsockopt((int)fd, SOL_LOCAL, LOCAL_PEERCRED, &c, &l) < 0 ? -1 : (int64_t)(uint32_t)c.cr_uid);
+#else
+    struct ucred c; socklen_t l = sizeof(c); return R(getsockopt((int)fd, SOL_SOCKET, SO_PEERCRED, &c, &l) < 0 ? -1 : (int64_t)(uint32_t)c.uid);
+#endif
+}
+LEAN_EXPORT lean_obj_res leansys_unix_peercred_pid(uint32_t fd) {
+#ifdef __APPLE__
+    pid_t p; socklen_t l = sizeof(p); return R(getsockopt((int)fd, SOL_LOCAL, LOCAL_PEERPID, &p, &l) < 0 ? 0 : (((int64_t)1 << 32) | (uint32_t)p));
+#else
+    struct ucred c; socklen_t l = sizeof(c); return R(getsockopt((int)fd, SOL_SOCKET, SO_PEERCRED, &c, &l) < 0 ? -1 : (((int64_t)1 << 32) | (uint32_t)c.pid));
+#endif
+}
+LEAN_EXPORT lean_obj_res leansys_unix_socketpair(uint32_t typ) { int sv[2]; sv[0] = sv[1] = -1; if (socketpair(AF_UNIX, (int)typ, 0, sv) < 0 || fcntl(sv[0], F_SETFD, FD_CLOEXEC) < 0 || fcntl(sv[1], F_SETFD, FD_CLOEXEC) < 0) { if (sv[0] >= 0) { close(sv[0]); close(sv[1]); } return R(-1); } return R(((int64_t)(uint32_t)sv[1] << 32) | (uint32_t)sv[0]); }
+LEAN_EXPORT lean_obj_res leansys_shutdown(uint32_t fd, uint32_t how) { return R(shutdown((int)fd, (int)how)); }
+LEAN_EXPORT lean_obj_res leansys_pipe_cloexec(void) { int p[2]; p[0] = p[1] = -1;
+#ifdef __APPLE__
+    if (pipe(p) < 0 || fcntl(p[0], F_SETFD, FD_CLOEXEC) < 0 || fcntl(p[1], F_SETFD, FD_CLOEXEC) < 0) { if (p[0] >= 0) { close(p[0]); close(p[1]); } return R(-1); }
+#else
+    if (pipe2(p, O_CLOEXEC) < 0) return R(-1);
+#endif
+    return R(((int64_t)(uint32_t)p[1] << 32) | (uint32_t)p[0]); }
