@@ -201,12 +201,18 @@ jobs:
           echo "$BIN_DIR" >> "$GITHUB_PATH"
           "$BIN_DIR/turbo-lean" --version
 
+      - name: Install pinned cache transport
+        if: steps.docs.outputs.skip != 'true'
+        id: transport
+        uses: Th0rgal/turbo-lean/.github/actions/install-cache-client@7fa70dcc0850a8e570caa89d2bc86568d01b6134
+
       - name: Restore per-module Lean cache (read-only)
         if: ${{ steps.docs.outputs.skip != 'true' }}
         env:
           LEANCI_CACHE_PROXY_URL: https://cas.lean.ci
           LEANCI_CACHE_PROXY_TOKEN: ""
           TURBO_LEAN_REMOTE_TOKEN: ""
+          CACHE_CLIENT: ${{ steps.transport.outputs.binary }}
           TRUSTED_CACHE_WRITE: ${{ steps.cache-trust.outputs.trusted_cache_write }}
         run: |
           set -euo pipefail
@@ -214,7 +220,7 @@ jobs:
           if [ "$TRUSTED_CACHE_WRITE" = "true" ]; then
             TRUST_DOMAIN="trusted"
           fi
-          turbo-lean --json cache pull --project-dir . --tag turbo-lean-cache --trust-domain "$TRUST_DOMAIN" \
+          "$CACHE_CLIENT" --json cache pull --project-dir . --tag turbo-lean-cache --trust-domain "$TRUST_DOMAIN" \
             || echo "::warning::turbo-lean cache pull skipped (no published cache pack yet or offline)"
           echo "TURBO_LEAN_NO_AUTO_PULL=1" >> "$GITHUB_ENV"
 
@@ -263,21 +269,20 @@ jobs:
           export PATH="$HOME/.elan/bin:$PATH"
           cargo test -- --nocapture
 
-      - name: Prune turbo-lean CAS & export post-verify .tlpack bundle (default-branch push only)
+      - name: Stage verified project cache for publication
         if: ${{ steps.docs.outputs.skip != 'true' && success() && steps.cache-trust.outputs.trusted_cache_write == 'true' }}
+        env:
+          CACHE_CLIENT: ${{ steps.transport.outputs.binary }}
         run: |
           set -euo pipefail
-          if command -v turbo-lean >/dev/null 2>&1 && [ -d "$TURBO_LEAN_HOME" ]; then
-            turbo-lean --json gc --max-reclaimable-bytes 2147483648 || true
-            mkdir -p "${RUNNER_TEMP}/.turbo-pack"
-            turbo-lean --json export -o "${RUNNER_TEMP}/.turbo-pack/cache.tlpack"
-            STAGE_DIR="${RUNNER_TEMP}/lean-sys-cas-stage"
-            rm -rf "$STAGE_DIR"
-            mkdir -p "$STAGE_DIR"
-            cp "${RUNNER_TEMP}/.turbo-pack/cache.tlpack" "$STAGE_DIR/cache.tlpack"
-            cp "$(command -v turbo-lean)" "$STAGE_DIR/turbo-lean"
-            (cd "$STAGE_DIR" && sha256sum cache.tlpack turbo-lean > sha256sums.txt)
-          fi
+          turbo-lean --json gc --max-reclaimable-bytes 2147483648 || true
+          STAGE_DIR="$RUNNER_TEMP/lean-sys-cas-stage"
+          mkdir -p "$STAGE_DIR" "$RUNNER_TEMP/.turbo-pack"
+          "$CACHE_CLIENT" cache scope --project-dir . --repo "$GITHUB_REPOSITORY" \
+            --out "$STAGE_DIR/scope.json" --pack-out "$STAGE_DIR/cache.tlpack"
+          cp "$STAGE_DIR/cache.tlpack" "$RUNNER_TEMP/.turbo-pack/cache.tlpack"
+          cp "$CACHE_CLIENT" "$STAGE_DIR/turbo-lean"
+          (cd "$STAGE_DIR" && sha256sum cache.tlpack scope.json turbo-lean > sha256sums.txt)
 
       - name: Upload SHA-256-verified CAS bundle for rolling release publish (default-branch push only)
         if: ${{ steps.docs.outputs.skip != 'true' && success() && steps.cache-trust.outputs.trusted_cache_write == 'true' }}
@@ -451,4 +456,6 @@ jobs:
           export TURBO_LEAN_HOME="${RUNNER_TEMP}/turbo-lean-home"
           mkdir -p "$TURBO_LEAN_HOME"
           "$STAGE_DIR/turbo-lean" --json import "$STAGE_DIR/cache.tlpack" --allow-unattested-trusted
-          "$STAGE_DIR/turbo-lean" --json cache push --project-dir . --tag turbo-lean-cache --keep 5
+          "$STAGE_DIR/turbo-lean" --json cache push --project-dir . --tag turbo-lean-cache --keep 5 \
+            --scope "$STAGE_DIR/scope.json" | tee "$RUNNER_TEMP/cache-publication.json"
+          jq -e '.cas.modules > 0 and .cas.blobs > 0' "$RUNNER_TEMP/cache-publication.json" >/dev/null
