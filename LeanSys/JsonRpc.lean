@@ -133,11 +133,13 @@ def UidDispatchSpec
   ∀ cred allowed req handler resp,
     dispatch cred allowed req handler = .ok resp ↔ cred.uid = allowed ∧ resp = handler req
 
-set_option linter.unusedVariables false in
-/-- Concrete mutant: ignores `allowed` and always returns the handler bytes. The frozen binder
-    name `cred` is mandated by ROADMAP_V2 §4.3; ignoring it is precisely the mutation. -/
+/-- Concrete mutant: ignores the uid gate and always returns the handler bytes. `cred` and
+    `_allowed` are bound and discarded so that the mutation — bypassing the gate entirely — is
+    explicit in the term, while the returned value stays definitionally `.ok (handler req)`. -/
 def uidBypassMutant (cred : LeanSys.Posix.PeerCred) (_allowed : UInt32)
     (req : BorrowedRpcRequest) (handler : BorrowedRpcRequest → ByteArray) : Except Unit ByteArray :=
+  let _ := cred
+  let _ := _allowed
   .ok (handler req)
 
 theorem uidBypassMutant_refuted : ¬ UidDispatchSpec uidBypassMutant := by

@@ -547,8 +547,11 @@ def TimerPopSpec (pop : TimerWheel → UInt64 → TimerWheel × Array TimerEntry
     (e ∈ (pop w nowNs).2 ↔ e ∈ w.entries ∧ e.deadline ≤ nowNs) ∧
     (e ∈ (pop w nowNs).1.entries ↔ e ∈ w.entries ∧ nowNs < e.deadline)
 
-/-- Concrete mutant: drops all fired timers instead of returning them. -/
+/-- Concrete mutant: drops all fired timers instead of returning them. `_nowNs` is bound and
+    discarded so that the mutation — ignoring the clock entirely — is explicit in the term,
+    while the returned pair stays definitionally `(w, #[])`. -/
 def dropExpiredMutant (w : TimerWheel) (_nowNs : UInt64) : TimerWheel × Array TimerEntry :=
+  let _ := _nowNs
   (w, #[])
 
 theorem dropExpiredMutant_refuted : ¬ TimerPopSpec dropExpiredMutant := by
