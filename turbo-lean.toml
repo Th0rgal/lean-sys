@@ -14,6 +14,14 @@ allow = [
   "LeanSys.Posix=LeanSys.Posix.rawNetAcceptPoll=leansys_net_accept_poll",
   "LeanSys.Posix=LeanSys.Posix.rawPtrRead=leansys_ptr_read",
   "LeanSys.Posix=LeanSys.Posix.rawPtrLoadIO=leansys_ptr_load_io",
+  "LeanSys.Posix=LeanSys.Posix.c_unixPeercredUid=leansys_unix_peercred_uid",
+  "LeanSys.Posix=LeanSys.Posix.c_unixPeercredPid=leansys_unix_peercred_pid",
+  "LeanSys.Posix=LeanSys.Posix.c_muxCreate=leansys_mux_create",
+  "LeanSys.Posix=LeanSys.Posix.c_muxCtl=leansys_mux_ctl",
+  "LeanSys.Posix=LeanSys.Posix.c_muxWait=leansys_mux_wait",
+  "LeanSys.Posix=LeanSys.Posix.c_unixSocketpair=leansys_unix_socketpair",
+  "LeanSys.Posix=LeanSys.Posix.c_shutdown=leansys_shutdown",
+  "LeanSys.Posix=LeanSys.Posix.c_pipeCloexec=leansys_pipe_cloexec",
 ]
 
 [unsafe]

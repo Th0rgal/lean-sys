@@ -95,4 +95,59 @@ def parseRequestSource? (src : ByteSource) : Option BorrowedRpcRequest := do
 def parseRequestBorrowed? (v : BorrowedSlice) : Option BorrowedRpcRequest :=
   parseRequestSource? (ByteSource.ofBorrowed v)
 
+/-! ## Wave 2b — pure authenticated JSON-RPC dispatch -/
+
+/-- Pure authenticated JSON-RPC dispatch (replaces the `pure (.ok 0)` stub). The IO `Fd` reader
+    stays outside this contract: success is `.ok resp` iff `cred.uid = allowed` and `resp` is
+    exactly `handler req`. -/
+def dispatchAuthedRpc (cred : LeanSys.Posix.PeerCred) (allowed : UInt32)
+    (req : BorrowedRpcRequest) (handler : BorrowedRpcRequest → ByteArray) : Except Unit ByteArray :=
+  if cred.uid == allowed then .ok (handler req) else .error ()
+
+/-- **Frozen target obligation (Wave 2b):** success is exactly the conjunction of uid match and
+    the handler's response bytes. -/
+theorem dispatchAuthedRpc_iff (cred : LeanSys.Posix.PeerCred) (allowed : UInt32)
+    (req : BorrowedRpcRequest) (handler : BorrowedRpcRequest → ByteArray) (resp : ByteArray) :
+    dispatchAuthedRpc cred allowed req handler = .ok resp ↔
+      cred.uid = allowed ∧ resp = handler req := by
+  unfold dispatchAuthedRpc
+  by_cases h : (cred.uid == allowed) = true
+  · have heq : cred.uid = allowed := beq_iff_eq.mp h
+    constructor
+    · intro hok
+      simp [h] at hok
+      exact ⟨heq, hok.symm⟩
+    · intro ⟨_, hr⟩
+      simp [h, hr]
+  · have hne : cred.uid ≠ allowed := fun heq => h (beq_iff_eq.mpr heq)
+    constructor
+    · intro hok
+      simp [h] at hok
+    · intro ⟨hu, _⟩
+      exact absurd hu hne
+
+/-- Explicit Wave 2b uid-dispatch specification. -/
+def UidDispatchSpec
+    (dispatch : LeanSys.Posix.PeerCred → UInt32 → BorrowedRpcRequest →
+      (BorrowedRpcRequest → ByteArray) → Except Unit ByteArray) : Prop :=
+  ∀ cred allowed req handler resp,
+    dispatch cred allowed req handler = .ok resp ↔ cred.uid = allowed ∧ resp = handler req
+
+/-- Concrete mutant: ignores `allowed` and always returns the handler bytes. -/
+def uidBypassMutant (_cred : LeanSys.Posix.PeerCred) (_allowed : UInt32)
+    (req : BorrowedRpcRequest) (handler : BorrowedRpcRequest → ByteArray) : Except Unit ByteArray :=
+  .ok (handler req)
+
+theorem uidBypassMutant_refuted : ¬ UidDispatchSpec uidBypassMutant := by
+  intro hspec
+  let cred : LeanSys.Posix.PeerCred := { uid := 1, gid := 1, pid? := none }
+  let tape := LeanSys.Codec.BorrowedJsonTape.indexSource
+    (LeanSys.Posix.ByteSource.ofByteArray ByteArray.empty)
+  let req : BorrowedRpcRequest :=
+    { idRaw? := none, method := "m", paramsTape := none, rawTape := tape }
+  let handler : BorrowedRpcRequest → ByteArray := fun _ => ByteArray.empty
+  have hok : uidBypassMutant cred 2 req handler = .ok ByteArray.empty := rfl
+  have hconj := (hspec cred 2 req handler ByteArray.empty).mp hok
+  exact absurd hconj.1 (by decide)
+
 end LeanSys.JsonRpc
