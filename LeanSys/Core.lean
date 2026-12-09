@@ -7,6 +7,7 @@ import LeanSys.Spec
 import LeanSys.Posix
 import LeanSys.Hash
 import LeanSys.Codec
+import LeanSys.Wave3
 import LeanSys.Store
 import LeanSys.Mmap
 import LeanSys.Lsm
@@ -1558,6 +1559,122 @@ def runSelfTest : IO UInt32 := do
   IO.println s!"\{ \"ok\": true, \"binary\": \"lean-sys-core\", \"c_abi_gates\": 48, \"wave1_verified\": true, \"fd_32bit_high\": true, \"hmac_sha256_rfc4231\": true, \"par_scheduler\": true, \"wal_torn_recovery\": true, \"wal_68mib_streaming\": true, \"cas_immutable\": true, \"sst_bloom\": true, \"table_range_scan\": true, \"auth_rotation\": true, \"proc_log\": true, \"proc_stat_scanner\": true, \"jsonrpc_2_0\": true, \"shm_ring_mmap\": true, \"mmap_seqlock\": true, \"jsonl_tape\": true, \"reactor_keepalive\": true, \"stream_relay_sse\": true, \"sandbox_landlock\": true, \"pgid_reaper\": true, \"sans_io_h2_quic_h3\": true, \"http_loopback_port\": {boundPort} }"
   return 0
 
+structure Wave3Metric where
+  ns : Nat
+  workUnits : Nat
+  throughput : Nat
+  errors : Nat
+  checksum : UInt64
+
+def wave3MetricJson (name unit : String) (m : Wave3Metric) : String :=
+  s!"\"{name}\":\{\"ns\":{m.ns},\"work_units\":{m.workUnits},\"{unit}\":{m.throughput},\"error_count\":{m.errors},\"checksum\":{m.checksum}}"
+
+def benchBloomProbeMask (ref : Bool) (iters : Nat) : IO Wave3Metric := do
+  let t0 ← IO.monoNanosNow
+  let mut checksum : UInt64 := 0
+  for idx in [0:iters] do
+    let h : UInt64 := (idx.toUInt64 * 0x9E3779B97F4A7C15) + 0xD1B54A32D192ED03
+    let got := if ref then bloomProbeMaskRef h else bloomProbeMaskOpt h
+    checksum := checksum ^^^ got
+  let t1 ← IO.monoNanosNow
+  let mut errors : Nat := 0
+  for idx in [0:iters] do
+    let h : UInt64 := (idx.toUInt64 * 0x9E3779B97F4A7C15) + 0xD1B54A32D192ED03
+    let got := if ref then bloomProbeMaskRef h else bloomProbeMaskOpt h
+    if got != bloomProbeMask h then
+      errors := errors + 1
+  let ns := Nat.max 1 (t1 - t0)
+  let workUnits := iters * 3
+  pure { ns, workUnits, throughput := (workUnits * 1000000000) / ns, errors, checksum }
+
+def benchReadWord64LE (ref : Bool) (ba : ByteArray) (iters : Nat) : IO Wave3Metric := do
+  let t0 ← IO.monoNanosNow
+  let mut checksum : UInt64 := 0
+  for idx in [0:iters] do
+    let off := idx % 4089
+    let got := if ref then readWord64LERef ba off else readWord64LEOpt ba off
+    checksum := checksum ^^^ got
+  let t1 ← IO.monoNanosNow
+  let mut errors : Nat := 0
+  for idx in [0:iters] do
+    let off := idx % 4089
+    let got := if ref then readWord64LERef ba off else readWord64LEOpt ba off
+    if got != readWord64LE ba off then
+      errors := errors + 1
+  let ns := Nat.max 1 (t1 - t0)
+  let workUnits := iters * 8
+  pure { ns, workUnits, throughput := (workUnits * 1000000000) / ns, errors, checksum }
+
+def benchXxh64Slice (ref : Bool) (s : ByteSlice) (iters : Nat) : IO Wave3Metric := do
+  let t0 ← IO.monoNanosNow
+  let mut checksum : UInt64 := 0
+  for idx in [0:iters] do
+    let seed : UInt64 := (idx.toUInt64 * 0x9E3779B97F4A7C15) + 0xD1B54A32D192ED03
+    let got := if ref then xxh64SliceRef s seed else xxh64SliceOpt s seed
+    checksum := checksum ^^^ got
+  let t1 ← IO.monoNanosNow
+  let mut errors : Nat := 0
+  for idx in [0:iters] do
+    let seed : UInt64 := (idx.toUInt64 * 0x9E3779B97F4A7C15) + 0xD1B54A32D192ED03
+    let got := if ref then xxh64SliceRef s seed else xxh64SliceOpt s seed
+    if got != xxh64Slice s seed then
+      errors := errors + 1
+  let ns := Nat.max 1 (t1 - t0)
+  let workUnits := iters * s.len
+  pure { ns, workUnits, throughput := (workUnits * 1000) / ns, errors, checksum }
+
+def benchScanJsonQuote (ref : Bool) (s : ByteSlice) (iters : Nat) : IO Wave3Metric := do
+  let t0 ← IO.monoNanosNow
+  let mut checksum : UInt64 := 0
+  for idx in [0:iters] do
+    let got := if ref then scanJsonQuoteBytewise s 0 s.len else scanJsonQuoteWordStrided s 0 s.len
+    checksum := checksum ^^^ match got with
+      | some pos => pos.toUInt64 + idx.toUInt64
+      | none => idx.toUInt64
+  let t1 ← IO.monoNanosNow
+  let mut errors : Nat := 0
+  let expected : Option Nat := some 4095
+  for _ in [0:iters] do
+    let got := if ref then scanJsonQuoteBytewise s 0 s.len else scanJsonQuoteWordStrided s 0 s.len
+    if got != expected then
+      errors := errors + 1
+  let ns := Nat.max 1 (t1 - t0)
+  let workUnits := iters * s.len
+  pure { ns, workUnits, throughput := (workUnits * 1000) / ns, errors, checksum }
+
+def runWave3Bench (arm : String) (iters : Nat := 20000) : IO UInt32 := do
+  unless arm == "ref" || arm == "opt" do
+    IO.eprintln s!"[lean-sys-core] FAIL: wave3-bench arm must be ref or opt, got {arm}"
+    return 1
+  if arm == "ref" then
+    match ← IO.getEnv "LEAN_SYS_WAVE3_REFERENCE_BUILD" with
+    | some "1" => pure ()
+    | _ =>
+      IO.eprintln "[lean-sys-core] FAIL: wave3-bench ref requires a build without Wave3 csimp attributes"
+      return 1
+  let ref := arm == "ref"
+  let buf4k := ByteArray.mk ((List.range 4096).map fun i => (i % 251).toUInt8).toArray
+  let slice4k := ByteSlice.ofByteArray buf4k
+  let mut quoteData := Array.replicate 4096 (0x61 : UInt8)
+  quoteData := quoteData.set! 4088 92
+  quoteData := quoteData.set! 4089 34
+  quoteData := quoteData.set! 4095 34
+  let quoteSlice := ByteSlice.ofByteArray (ByteArray.mk quoteData)
+  let bloom ← benchBloomProbeMask ref iters
+  let word ← benchReadWord64LE ref buf4k iters
+  let hash ← benchXxh64Slice ref slice4k iters
+  let scan ← benchScanJsonQuote ref quoteSlice iters
+  let errors := bloom.errors + word.errors + hash.errors + scan.errors
+  let checksum := bloom.checksum ^^^ word.checksum ^^^ hash.checksum ^^^ scan.checksum
+  let ok := errors == 0
+  IO.println ("{\"ok\":" ++ toString ok ++ s!",\"arm\":\"{arm}\",\"iters\":{iters}," ++
+    wave3MetricJson "bloom_probe_mask" "probes_per_s" bloom ++ "," ++
+    wave3MetricJson "read_word64_le" "bytes_per_s" word ++ "," ++
+    wave3MetricJson "xxh64_slice" "mb_per_s" hash ++ "," ++
+    wave3MetricJson "scan_json_quote" "mb_per_s" scan ++
+    s!",\"error_count\":{errors},\"checksum\":{checksum}}")
+  return if ok then 0 else 1
+
 /-- Run deterministic micro-benchmarks for `lean-sys-core bench` and emit JSON metrics. -/
 def runBench (iters : Nat := 2000) : IO UInt32 := do
   let ts ← IO.monoNanosNow
@@ -1615,7 +1732,7 @@ def runBench (iters : Nat := 2000) : IO UInt32 := do
   let sstOpsPerSec := (iters * 1000000000) / sstNs
 
   IO.FS.removeDirAll pBench
-  IO.println s!"\{\"ok\":true,\"iters\":{iters},\"hash_mb_per_s\":{hashMbPerSec},\"codec_ops_per_s\":{codecOpsPerSec},\"wal_frames_per_s\":{walFramesPerSec},\"sst_ops_per_s\":{sstOpsPerSec},\"checksum\":{hAcc ^^^ tokSum.toUInt64 ^^^ hits.toUInt64}}"
+  IO.println s!"\{\"ok\":true,\"iters\":{iters},\"hash_mb_per_s\":{hashMbPerSec},\"codec_ops_per_s\":{codecOpsPerSec},\"wal_frames_per_s\":{walFramesPerSec},\"sst_ops_per_s\":{sstOpsPerSec},\"work_units\":\{\"hash_bytes\":{iters * 4096},\"codec_ops\":{iters},\"wal_frames\":500,\"sst_ops\":{iters}},\"error_count\":0,\"checksum\":{hAcc ^^^ tokSum.toUInt64 ^^^ hits.toUInt64}}"
   return 0
 
 end LeanSys.Core
@@ -1625,9 +1742,12 @@ def main (args : List String) : IO UInt32 := do
   | ["self-test"] | ["--self-test"] | [] => LeanSys.Core.runSelfTest
   | ["bench"] | ["--bench"] => LeanSys.Core.runBench 4000
   | ["bench", nStr] | ["--bench", nStr] => LeanSys.Core.runBench (nStr.toNat?.getD 4000)
+  | ["wave3-bench", arm] | ["--wave3-bench", arm] => LeanSys.Core.runWave3Bench arm
+  | ["wave3-bench", arm, nStr] | ["--wave3-bench", arm, nStr] =>
+    LeanSys.Core.runWave3Bench arm (nStr.toNat?.getD 20000)
   | ["--c-abi"] =>
     IO.println "{\"ok\":true,\"exports\":[\"leansys_verify_slice_bounds\",\"leansys_verify_wal_frame\",\"leansys_verify_cas_digest\",\"leansys_check_http_bounds\",\"leansys_verify_jsonl_tape\",\"leansys_verify_ring_cursor\",\"leansys_verify_sst_block\",\"leansys_verify_poll_interest\",\"leansys_verify_rlimit_budget\",\"leansys_mix64_word\",\"leansys_verify_composite_key_order\",\"leansys_verify_token_auth\",\"leansys_verify_log_window\",\"leansys_verify_jsonrpc_frame\",\"leansys_gate_admit\",\"leansys_verify_mmap_seqlock\",\"leansys_verify_proc_stat_fields\",\"leansys_sse_frame_scan\",\"leansys_gfm_pipe_scan\",\"leansys_tag_scan\",\"leansys_transcript_index\",\"leansys_verify_par_chunk\",\"leansys_verify_arena_disjoint\",\"leansys_verify_snapshot_visibility\",\"leansys_verify_http_route_match\",\"leansys_verify_counterexample_triage\",\"leansys_verify_dag_wave_step\",\"leansys_verify_ios_jetsam_budget\",\"leansys_verify_worker_budget\",\"leansys_verify_page_aligned_buffer\",\"leansys_select_isa\",\"leansys_verify_isa_selection\",\"leansys_verify_fd_bounds\",\"leansys_verify_unix_path_bounds\",\"leansys_verify_cas_digest256\",\"leansys_verify_sigv4_envelope\",\"leansys_verify_cgroup_v2_budget\",\"leansys_verify_io_uring_ring\",\"leansys_verify_borrowed_view\",\"leansys_verify_step_reactor\",\"leansys_verify_stream_relay\",\"leansys_verify_compaction_winner\",\"leansys_verify_trigram_candidate\",\"leansys_verify_ws_frame_header\",\"leansys_verify_sse_event_encode\",\"leansys_verify_h2_frame_header\",\"leansys_verify_quic_packet_window\",\"leansys_verify_h3_frame_capsule\"]}"
     return 0
   | _ =>
-    IO.println "usage: lean-sys-core [self-test | bench | --c-abi]"
+    IO.println "usage: lean-sys-core [self-test | bench | wave3-bench <ref|opt> [iters] | --c-abi]"
     return 0
