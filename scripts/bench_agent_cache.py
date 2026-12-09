@@ -101,12 +101,15 @@ def main():
                 "time_to_check_s": round(setup_s + pull_s + build_s, 3),
                 "modules_compiled": build["modules_compiled"],
                 "modules_cached": build["modules_cached"], "modules_total": build["modules_total"],
+                "modules_up_to_date_reused": build["modules_up_to_date_reused"],
             }
             shutil.rmtree(checkout)
     print(json.dumps(result, indent=2))
     cold, warm = result["cold"], result["restored"]
-    if not (warm["modules_total"] == cold["modules_total"] and cold["modules_cached"] == 0
-            and warm["modules_cached"] > 0 and warm["modules_compiled"] < cold["modules_compiled"]):
+    cold_hits = cold["modules_cached"] + cold["modules_up_to_date_reused"]
+    warm_hits = warm["modules_cached"] + warm["modules_up_to_date_reused"]
+    if not (warm["modules_total"] == cold["modules_total"] and cold_hits == 0 and warm_hits > 0
+            and warm["modules_compiled"] < cold["modules_compiled"]):
         raise SystemExit("Restore did not measurably reduce compilation on the same target cone")
 
 
