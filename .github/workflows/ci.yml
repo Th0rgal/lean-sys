@@ -119,8 +119,10 @@ jobs:
           restore-keys: |
             lean-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain') }}-
 
-      - name: Restore turbo-lean CAS cache (TURBO_LEAN_HOME)
-        if: ${{ steps.docs.outputs.skip != 'true' }}
+      # A database imported as trusted cannot downgrade its records to the PR's
+      # untrusted domain. Import public CAS/portable packs into an empty PR store.
+      - name: Restore trusted turbo-lean CAS cache on default-branch builds
+        if: steps.docs.outputs.skip != 'true' && steps.cache-trust.outputs.trusted_cache_write == 'true'
         id: cache-cas
         uses: actions/cache/restore@v4
         with:
@@ -255,6 +257,8 @@ jobs:
       - name: Run Lean 4 CI verification gates (turbo-lean build, self-test, spec audit, TCB & shim hygiene)
         if: ${{ steps.docs.outputs.skip != 'true' }}
         env:
+          # PRs request :c outputs for their explicitly linked executable.
+          TURBO_LEAN_EMIT_C: "1"
           TURBO_LEAN_TRUST_DOMAIN: ${{ steps.cache-trust.outputs.trusted_cache_write == 'true' && 'trusted' || 'untrusted' }}
         run: |
           export PATH="$HOME/.elan/bin:$PATH"
