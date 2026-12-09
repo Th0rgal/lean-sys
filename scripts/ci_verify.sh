@@ -4,7 +4,14 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-export PATH="/var/lib/orb-node/work/caches/elan/toolchains/leanprover--lean4---v4.36.0/bin:/var/lib/orb-node/work/caches/elan/bin:/var/lib/sandboxed-node/work/caches/elan/toolchains/leanprover--lean4---v4.36.0/bin:/var/lib/sandboxed-node/caches/elan/toolchains/leanprover--lean4---v4.36.0/bin:/var/lib/sandboxed-node/.elan/toolchains/leanprover--lean4---v4.36.0/bin:$HOME/.elan/bin:/usr/local/cargo/bin:/opt/orb/bin:$PATH"
+# Prefer the shared-cache toolchain named by `lean-toolchain` (e.g. `leanprover/lean4:v4.36.0`
+# -> `leanprover--lean4---v4.36.0`), then elan's proxies, so bumping the pin needs no edit here.
+TC_DIR="$(tr -d '[:space:]' < lean-toolchain | sed -e 's|/|--|g' -e 's|:|---|g')"
+TC_PATH=""
+for ELAN_ROOT in /var/lib/orb-node/work/caches/elan /var/lib/sandboxed-node/work/caches/elan /var/lib/sandboxed-node/caches/elan /var/lib/sandboxed-node/.elan; do
+  TC_PATH="$TC_PATH${TC_PATH:+:}$ELAN_ROOT/toolchains/$TC_DIR/bin"
+done
+export PATH="$TC_PATH:/var/lib/orb-node/work/caches/elan/bin:$HOME/.elan/bin:/usr/local/cargo/bin:/opt/orb/bin:$PATH"
 
 if [[ "${1:-}" == "--sync-docs" ]]; then
   python3 scripts/sync_docs_inventory.py
