@@ -153,5 +153,69 @@ theorem uidBypassMutant_refuted : ¬ UidDispatchSpec uidBypassMutant := by
   have hok : uidBypassMutant cred 2 req handler = .ok ByteArray.empty := rfl
   have hconj := (hspec cred 2 req handler ByteArray.empty).mp hok
   exact absurd hconj.1 (by decide)
+/-- Alias of the Codec multi-span response. The body is a borrowed slice, not a copied string. -/
+abbrev BorrowedRpcResponse := LeanSys.Codec.BorrowedRpcResponse
+
+/-- Alias of `Codec.formatSuccessSource`: framing bytes plus one borrowed result span. -/
+@[inline] def formatSuccessSource (idRaw? : Option String) (result : ByteSlice) : Array WireSpan :=
+  LeanSys.Codec.formatSuccessSource idRaw? result
+
+/-- Alias of `Codec.formatErrorSource`: framing bytes plus one borrowed message span. -/
+@[inline] def formatErrorSource (idRaw? : Option String) (code : Int) (message : ByteSlice) : Array WireSpan :=
+  LeanSys.Codec.formatErrorSource idRaw? code message
+
+/-- Bytes of the shipped `formatSuccess`: `head ++ result ++ "}"`. -/
+theorem formatSuccess_bytes (idRaw? : Option String) (resultJson : String) :
+    (formatSuccess idRaw? resultJson).toUTF8 =
+      LeanSys.Codec.successHead idRaw? ++ resultJson.toUTF8 ++ "}".toUTF8 := by
+  unfold formatSuccess LeanSys.Codec.successHead
+  rfl
+
+/-- Bytes of the shipped `formatError`: `head ++ message ++ "\"}}`, message inside quotes. -/
+theorem formatError_bytes (idRaw? : Option String) (code : Int) (message : String) :
+    (formatError idRaw? code message).toUTF8 =
+      LeanSys.Codec.errorHead idRaw? code ++ message.toUTF8 ++ "\"}}".toUTF8 := by
+  unfold formatError LeanSys.Codec.errorHead
+  rfl
+
+/-- `ByteSlice.toStringLossy` round-trips exactly on valid UTF-8 windows. -/
+theorem toStringLossy_toUTF8 (s : ByteSlice) (h : s.toByteArray.IsValidUTF8) :
+    s.toStringLossy.toUTF8 = s.toByteArray := by
+  unfold ByteSlice.toStringLossy
+  simp only [String.fromUTF8!, h, ↓reduceDIte]
+  rfl
+
+/-- **Wave 1 observable obligation (shipped-API form).** The borrowed success encoder is
+    byte-identical to shipped `JsonRpc.formatSuccess` whenever the borrowed result window is
+    valid UTF-8. The frozen §3.1 literal drops this hypothesis and is therefore not a
+    proposition for arbitrary bytes — see `formatErrorSource_frozen_not_total`. -/
+theorem formatSuccessSource_observable (idRaw? : Option String) (result : ByteSlice)
+    (hutf8 : result.toByteArray.IsValidUTF8) :
+    flattenSpans (formatSuccessSource idRaw? result) =
+      (formatSuccess idRaw? result.toStringLossy).toUTF8 := by
+  unfold formatSuccessSource
+  rw [LeanSys.Codec.formatSuccessSource_raw, formatSuccess_bytes, toStringLossy_toUTF8 result hutf8]
+
+/-- **Wave 1 observable obligation (shipped-API form).** The borrowed error encoder is
+    byte-identical to shipped `JsonRpc.formatError` whenever the borrowed message window is
+    valid UTF-8. -/
+theorem formatErrorSource_observable (idRaw? : Option String) (code : Int) (message : ByteSlice)
+    (hutf8 : message.toByteArray.IsValidUTF8) :
+    flattenSpans (formatErrorSource idRaw? code message) =
+      (formatError idRaw? code message.toStringLossy).toUTF8 := by
+  unfold formatErrorSource
+  rw [LeanSys.Codec.formatErrorSource_raw, formatError_bytes, toStringLossy_toUTF8 message hutf8]
+
+/-- **Counterexample to the literal frozen §3.1 statement.** `ByteSlice.toStringLossy` is
+    `String.fromUTF8!`, which is only a function on valid UTF-8; on `#[0xFF]` the frozen
+    right-hand side has no value, so `formatErrorSource idRaw? code message =
+    (formatError idRaw? code message.toStringLossy).toUTF8` cannot hold for arbitrary bytes.
+    This is the concrete witness behind the `spec:relax-constraint` entry in the Spec Brief. -/
+theorem formatErrorSource_frozen_not_total :
+    ∃ message : ByteSlice, (String.fromUTF8? message.toByteArray).isNone = true :=
+  ⟨{ ba := ByteArray.mk #[0xFF], off := 0, len := 1 }, by decide⟩
+
+theorem parseRequestBorrowed?_frozen (v : BorrowedSlice) :
+    parseRequestBorrowed? v = parseRequestSource? (ByteSource.ofBorrowed v) := rfl
 
 end LeanSys.JsonRpc

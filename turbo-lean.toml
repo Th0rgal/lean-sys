@@ -29,6 +29,14 @@ allow = [
   "LeanSys.Posix.BorrowedSlice.unsafeFromRawParts?",
 ]
 
+[csimp]
+allow = [
+  "LeanSys.Hash.bloomProbeMask_csimp",
+  "LeanSys.Hash.readWord64LE_csimp",
+  "LeanSys.Hash.xxh64Slice_csimp",
+  "LeanSys.Codec.scanJsonQuote_csimp",
+]
+
 [cache]
 auto_pull = true
 repo = "Th0rgal/lean-sys"

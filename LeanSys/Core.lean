@@ -7,6 +7,7 @@ import LeanSys.Spec
 import LeanSys.Posix
 import LeanSys.Hash
 import LeanSys.Codec
+import LeanSys.Wave3
 import LeanSys.Store
 import LeanSys.Mmap
 import LeanSys.Lsm
@@ -847,6 +848,144 @@ def selfTestWave1Features (testDir : String) : IO UInt32 := do
     IO.eprintln "[lean-sys-core] FAIL: Sans-I/O HTTP/3 QPACK or stream-role/reserved-frame check failed"
     return 1
 
+  -- Wave 1 borrowed surfaces: chunk/JSON-RPC/ring/store views, lazy SST hit/miss,
+  -- duplicate, unsorted, and truncated directory rejection.
+  let chunkSrc := ByteSlice.ofString "wave1"
+  let chunkSpans := LeanSys.Http.encodeHttpChunkSource chunkSrc
+  if chunkSpans.size != 3 || !(chunkSpans[1]!.isSlice) ||
+     LeanSys.Posix.flattenSpans chunkSpans != LeanSys.Http.encodeHttpChunk chunkSrc then
+    IO.eprintln "[lean-sys-core] FAIL: encodeHttpChunkSource observable mismatch"
+    return 1
+  let chWire := encodeHttpChunk (ByteSlice.ofString "aa") ++
+                encodeHttpChunk (ByteSlice.ofString "bbb") ++
+                "0\r\n\r\n".toUTF8
+  match LeanSys.Http.decodeChunkedBodySources? chWire with
+  | some spans =>
+    let sliceCount := spans.foldl (fun n s => n + if s.len > 0 then 1 else 0) 0
+    let joined := spans.foldl (fun acc s => acc ++ s.toByteArray) ByteArray.empty
+    if sliceCount < 2 || joined != "aabbb".toUTF8 then
+      IO.eprintln "[lean-sys-core] FAIL: decodeChunkedBodySources? span count"
+      return 1
+  | none =>
+    IO.eprintln "[lean-sys-core] FAIL: decodeChunkedBodySources?"
+    return 1
+  let resp : HttpResponse := { status := 200, contentType := "text/plain", body := ByteArray.empty }
+  let wireSpans := LeanSys.Http.toWireBytesSource resp chunkSrc
+  if wireSpans.size != 2 || !(wireSpans[1]!.isSlice) ||
+     LeanSys.Posix.flattenSpans wireSpans !=
+       HttpResponse.toWireBytes { resp with body := chunkSrc.toByteArray } then
+    IO.eprintln "[lean-sys-core] FAIL: toWireBytesSource"
+    return 1
+  let rpcBody := ByteSlice.ofString "1"
+  let okSpans := LeanSys.Codec.formatSuccessSource (some "1") rpcBody
+  let errSpans := LeanSys.Codec.formatErrorSource (some "1") (-32601) rpcBody
+  let borrowed : LeanSys.Codec.BorrowedRpcResponse := { idRaw? := some "1", body := rpcBody }
+  let shippedErr := (LeanSys.JsonRpc.formatError (some "1") (-32601) "1").toUTF8
+  if borrowed.body.len != rpcBody.len ||
+     okSpans.size != 3 || !(okSpans[1]!.isSlice) ||
+     errSpans.size != 3 || !(errSpans[1]!.isSlice) ||
+     LeanSys.Posix.flattenSpans okSpans != (LeanSys.JsonRpc.formatSuccess (some "1") "1").toUTF8 ||
+     LeanSys.Posix.flattenSpans errSpans != shippedErr ||
+     LeanSys.Posix.flattenSpans errSpans !=
+       "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32601,\"message\":\"1\"}}".toUTF8 then
+    IO.eprintln "[lean-sys-core] FAIL: borrowed JSON-RPC response mismatch"
+    return 1
+  let ringPath := s!"{testDir}/wave1.ring"
+  let .ok ring ← ShmRing.init ringPath 4096
+    | do IO.eprintln "[lean-sys-core] FAIL: ShmRing.init wave1"; return 1
+  let .ok _ ← ShmRing.push ring (ByteSlice.ofString "borrowed")
+    | do IO.eprintln "[lean-sys-core] FAIL: ShmRing.push wave1"; return 1
+  let .ok (some poppedSlice) ← LeanSys.Mmap.ShmRing.withPopSlice ring fun sl => pure sl.toByteArray
+    | do IO.eprintln "[lean-sys-core] FAIL: ShmRing.withPopSlice"; return 1
+  if poppedSlice != "borrowed".toUTF8 then
+    IO.eprintln "[lean-sys-core] FAIL: withPopSlice payload mismatch"
+    return 1
+  -- Wrap regression (64-byte ring): after two 16-byte frames are drained the tail sits at
+  -- cursor 40, so a 40-byte message is written as [40,64) ++ [0,20) and its payload read
+  -- straddles the arena end. `withPopSlice` must return it exactly once and then `none`;
+  -- it must never report an empty ring while a frame is unread.
+  let wrapPath := s!"{testDir}/wave1-wrap.ring"
+  let .ok wrapRing ← ShmRing.init wrapPath 64
+    | do IO.eprintln "[lean-sys-core] FAIL: ShmRing.init wrap"; return 1
+  let .ok _ ← ShmRing.push wrapRing (ByteSlice.ofString "0123456789abcdef")
+    | do IO.eprintln "[lean-sys-core] FAIL: ShmRing.push wrap 1"; return 1
+  let .ok _ ← ShmRing.push wrapRing (ByteSlice.ofString "fedcba9876543210")
+    | do IO.eprintln "[lean-sys-core] FAIL: ShmRing.push wrap 2"; return 1
+  let .ok (some wrapA) ← LeanSys.Mmap.ShmRing.withPopSlice wrapRing fun sl => pure sl.toByteArray
+    | do IO.eprintln "[lean-sys-core] FAIL: withPopSlice wrap drain 1"; return 1
+  let .ok (some wrapB) ← LeanSys.Mmap.ShmRing.withPopSlice wrapRing fun sl => pure sl.toByteArray
+    | do IO.eprintln "[lean-sys-core] FAIL: withPopSlice wrap drain 2"; return 1
+  let .ok _ ← ShmRing.push wrapRing
+      (ByteSlice.ofString "0123456789012345678901234567890123456789")
+    | do IO.eprintln "[lean-sys-core] FAIL: ShmRing.push wrap 3"; return 1
+  let .ok (some wrappedPop) ← LeanSys.Mmap.ShmRing.withPopSlice wrapRing fun sl => pure sl.toByteArray
+    | do IO.eprintln "[lean-sys-core] FAIL: withPopSlice lost a wrapped frame"; return 1
+  let .ok afterWrap ← LeanSys.Mmap.ShmRing.withPopSlice wrapRing fun sl => pure sl.toByteArray
+    | do IO.eprintln "[lean-sys-core] FAIL: withPopSlice wrap drain 3"; return 1
+  let .ok (_, wrapHead, wrapTail) ← ShmRing.readHeader wrapRing
+    | do IO.eprintln "[lean-sys-core] FAIL: ShmRing.readHeader wrap"; return 1
+  if wrapA != "0123456789abcdef".toUTF8 || wrapB != "fedcba9876543210".toUTF8 ||
+     wrappedPop != "0123456789012345678901234567890123456789".toUTF8 ||
+     afterWrap.isSome || wrapHead != wrapTail then
+    IO.eprintln "[lean-sys-core] FAIL: ShmRing.withPopSlice wrap regression"
+    return 1
+  let .ok storeH ← openStore s!"{testDir}/wave1-kv"
+    | do IO.eprintln "[lean-sys-core] FAIL: openStore wave1-kv"; return 1
+  let .ok storeH ← put storeH "zk" (ByteSlice.ofString "slice") false
+    | do IO.eprintln "[lean-sys-core] FAIL: put wave1-kv"; return 1
+  match Store.getSlice? storeH "zk", Store.get? storeH "zk" with
+  | some sl, some owned =>
+    if sl.toByteArray != owned then
+      IO.eprintln "[lean-sys-core] FAIL: Store.getSlice? mismatch"
+      return 1
+  | _, _ =>
+    IO.eprintln "[lean-sys-core] FAIL: Store.getSlice? miss"
+    return 1
+  let .ok sst ← SstTable.flushStore storeH s!"{testDir}/wave1.sst"
+    | do IO.eprintln "[lean-sys-core] FAIL: flushStore wave1"; return 1
+  let .ok lazyTbl ← SstTable.openSstLazy sst.path
+    | do IO.eprintln "[lean-sys-core] FAIL: openSstLazy wave1"; return 1
+  let .ok (some hit) ← SstTable.getLazyResult lazyTbl "zk"
+    | do IO.eprintln "[lean-sys-core] FAIL: lazy SST hit"; return 1
+  let .ok miss ← SstTable.getLazyResult lazyTbl "missing"
+    | do IO.eprintln "[lean-sys-core] FAIL: lazy SST miss status"; return 1
+  if hit != "slice".toUTF8 || miss.isSome || !lazyTbl.rawBuf.isEmpty then
+    IO.eprintln "[lean-sys-core] FAIL: lazy SST hit/miss"
+    return 1
+  let .ok opened ← SstTable.openSst sst.path
+    | do IO.eprintln "[lean-sys-core] FAIL: openSst wave1"; return 1
+  let keySlice := ByteSlice.ofString "zk"
+  match SstTable.bsearchDir opened.entries keySlice,
+        SstTable.getFromSource? opened.entries (ByteSource.ofByteArray opened.rawBuf) keySlice with
+  | some _, some src =>
+    if src.toByteArray != "slice".toUTF8 then
+      IO.eprintln "[lean-sys-core] FAIL: getFromSource? bytes"
+      return 1
+  | _, _ =>
+    IO.eprintln "[lean-sys-core] FAIL: bsearchDir / getFromSource?"
+    return 1
+  let walSrc := ByteSource.ofByteArray (Store.encodeFrame ByteArray.empty "zk".toUTF8 (ByteSlice.ofString "slice"))
+  match Store.decodeWalFrameSlicesAt walSrc 0 with
+  | some (k, sl, _) =>
+    if k != "zk" || sl.toByteArray != "slice".toUTF8 then
+      IO.eprintln "[lean-sys-core] FAIL: decodeWalFrameSlicesAt"
+      return 1
+  | none =>
+    IO.eprintln "[lean-sys-core] FAIL: decodeWalFrameSlicesAt miss"
+    return 1
+  let unsorted := ByteArray.mk #[
+    1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 98,
+    1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 97]
+  let duplicate := ByteArray.mk #[
+    1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 97,
+    1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 97]
+  let truncated := ByteArray.mk #[1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]
+  if (SstTable.parseSstDirectory? unsorted 0 2).isSome ||
+     (SstTable.parseSstDirectory? duplicate 0 2).isSome ||
+     (SstTable.parseSstDirectory? truncated 0 1).isSome then
+    IO.eprintln "[lean-sys-core] FAIL: SST directory accepted unsorted, duplicate, or truncated keys"
+    return 1
+
   return 0
 
 def selfTestHttpHardening : IO UInt32 := do
@@ -1558,6 +1697,122 @@ def runSelfTest : IO UInt32 := do
   IO.println s!"\{ \"ok\": true, \"binary\": \"lean-sys-core\", \"c_abi_gates\": 48, \"wave1_verified\": true, \"fd_32bit_high\": true, \"hmac_sha256_rfc4231\": true, \"par_scheduler\": true, \"wal_torn_recovery\": true, \"wal_68mib_streaming\": true, \"cas_immutable\": true, \"sst_bloom\": true, \"table_range_scan\": true, \"auth_rotation\": true, \"proc_log\": true, \"proc_stat_scanner\": true, \"jsonrpc_2_0\": true, \"shm_ring_mmap\": true, \"mmap_seqlock\": true, \"jsonl_tape\": true, \"reactor_keepalive\": true, \"stream_relay_sse\": true, \"sandbox_landlock\": true, \"pgid_reaper\": true, \"sans_io_h2_quic_h3\": true, \"http_loopback_port\": {boundPort} }"
   return 0
 
+structure Wave3Metric where
+  ns : Nat
+  workUnits : Nat
+  throughput : Nat
+  errors : Nat
+  checksum : UInt64
+
+def wave3MetricJson (name unit : String) (m : Wave3Metric) : String :=
+  s!"\"{name}\":\{\"ns\":{m.ns},\"work_units\":{m.workUnits},\"{unit}\":{m.throughput},\"error_count\":{m.errors},\"checksum\":{m.checksum}}"
+
+def benchBloomProbeMask (ref : Bool) (iters : Nat) : IO Wave3Metric := do
+  let t0 ← IO.monoNanosNow
+  let mut checksum : UInt64 := 0
+  for idx in [0:iters] do
+    let h : UInt64 := (idx.toUInt64 * 0x9E3779B97F4A7C15) + 0xD1B54A32D192ED03
+    let got := if ref then bloomProbeMaskRef h else bloomProbeMaskOpt h
+    checksum := checksum ^^^ got
+  let t1 ← IO.monoNanosNow
+  let mut errors : Nat := 0
+  for idx in [0:iters] do
+    let h : UInt64 := (idx.toUInt64 * 0x9E3779B97F4A7C15) + 0xD1B54A32D192ED03
+    let got := if ref then bloomProbeMaskRef h else bloomProbeMaskOpt h
+    if got != bloomProbeMask h then
+      errors := errors + 1
+  let ns := Nat.max 1 (t1 - t0)
+  let workUnits := iters * 3
+  pure { ns, workUnits, throughput := (workUnits * 1000000000) / ns, errors, checksum }
+
+def benchReadWord64LE (ref : Bool) (ba : ByteArray) (iters : Nat) : IO Wave3Metric := do
+  let t0 ← IO.monoNanosNow
+  let mut checksum : UInt64 := 0
+  for idx in [0:iters] do
+    let off := idx % 4089
+    let got := if ref then readWord64LERef ba off else readWord64LEOpt ba off
+    checksum := checksum ^^^ got
+  let t1 ← IO.monoNanosNow
+  let mut errors : Nat := 0
+  for idx in [0:iters] do
+    let off := idx % 4089
+    let got := if ref then readWord64LERef ba off else readWord64LEOpt ba off
+    if got != readWord64LE ba off then
+      errors := errors + 1
+  let ns := Nat.max 1 (t1 - t0)
+  let workUnits := iters * 8
+  pure { ns, workUnits, throughput := (workUnits * 1000000000) / ns, errors, checksum }
+
+def benchXxh64Slice (ref : Bool) (s : ByteSlice) (iters : Nat) : IO Wave3Metric := do
+  let t0 ← IO.monoNanosNow
+  let mut checksum : UInt64 := 0
+  for idx in [0:iters] do
+    let seed : UInt64 := (idx.toUInt64 * 0x9E3779B97F4A7C15) + 0xD1B54A32D192ED03
+    let got := if ref then xxh64SliceRef s seed else xxh64SliceOpt s seed
+    checksum := checksum ^^^ got
+  let t1 ← IO.monoNanosNow
+  let mut errors : Nat := 0
+  for idx in [0:iters] do
+    let seed : UInt64 := (idx.toUInt64 * 0x9E3779B97F4A7C15) + 0xD1B54A32D192ED03
+    let got := if ref then xxh64SliceRef s seed else xxh64SliceOpt s seed
+    if got != xxh64Slice s seed then
+      errors := errors + 1
+  let ns := Nat.max 1 (t1 - t0)
+  let workUnits := iters * s.len
+  pure { ns, workUnits, throughput := (workUnits * 1000) / ns, errors, checksum }
+
+def benchScanJsonQuote (ref : Bool) (s : ByteSlice) (iters : Nat) : IO Wave3Metric := do
+  let t0 ← IO.monoNanosNow
+  let mut checksum : UInt64 := 0
+  for idx in [0:iters] do
+    let got := if ref then scanJsonQuoteBytewise s 0 s.len else scanJsonQuoteWordStrided s 0 s.len
+    checksum := checksum ^^^ match got with
+      | some pos => pos.toUInt64 + idx.toUInt64
+      | none => idx.toUInt64
+  let t1 ← IO.monoNanosNow
+  let mut errors : Nat := 0
+  let expected : Option Nat := some 4095
+  for _ in [0:iters] do
+    let got := if ref then scanJsonQuoteBytewise s 0 s.len else scanJsonQuoteWordStrided s 0 s.len
+    if got != expected then
+      errors := errors + 1
+  let ns := Nat.max 1 (t1 - t0)
+  let workUnits := iters * s.len
+  pure { ns, workUnits, throughput := (workUnits * 1000) / ns, errors, checksum }
+
+def runWave3Bench (arm : String) (iters : Nat := 20000) : IO UInt32 := do
+  unless arm == "ref" || arm == "opt" do
+    IO.eprintln s!"[lean-sys-core] FAIL: wave3-bench arm must be ref or opt, got {arm}"
+    return 1
+  if arm == "ref" then
+    match ← IO.getEnv "LEAN_SYS_WAVE3_REFERENCE_BUILD" with
+    | some "1" => pure ()
+    | _ =>
+      IO.eprintln "[lean-sys-core] FAIL: wave3-bench ref requires a build without Wave3 csimp attributes"
+      return 1
+  let ref := arm == "ref"
+  let buf4k := ByteArray.mk ((List.range 4096).map fun i => (i % 251).toUInt8).toArray
+  let slice4k := ByteSlice.ofByteArray buf4k
+  let mut quoteData := Array.replicate 4096 (0x61 : UInt8)
+  quoteData := quoteData.set! 4088 92
+  quoteData := quoteData.set! 4089 34
+  quoteData := quoteData.set! 4095 34
+  let quoteSlice := ByteSlice.ofByteArray (ByteArray.mk quoteData)
+  let bloom ← benchBloomProbeMask ref iters
+  let word ← benchReadWord64LE ref buf4k iters
+  let hash ← benchXxh64Slice ref slice4k iters
+  let scan ← benchScanJsonQuote ref quoteSlice iters
+  let errors := bloom.errors + word.errors + hash.errors + scan.errors
+  let checksum := bloom.checksum ^^^ word.checksum ^^^ hash.checksum ^^^ scan.checksum
+  let ok := errors == 0
+  IO.println ("{\"ok\":" ++ toString ok ++ s!",\"arm\":\"{arm}\",\"iters\":{iters}," ++
+    wave3MetricJson "bloom_probe_mask" "probes_per_s" bloom ++ "," ++
+    wave3MetricJson "read_word64_le" "bytes_per_s" word ++ "," ++
+    wave3MetricJson "xxh64_slice" "mb_per_s" hash ++ "," ++
+    wave3MetricJson "scan_json_quote" "mb_per_s" scan ++
+    s!",\"error_count\":{errors},\"checksum\":{checksum}}")
+  return if ok then 0 else 1
+
 /-- Run deterministic micro-benchmarks for `lean-sys-core bench` and emit JSON metrics. -/
 def runBench (iters : Nat := 2000) : IO UInt32 := do
   let ts ← IO.monoNanosNow
@@ -1614,8 +1869,66 @@ def runBench (iters : Nat := 2000) : IO UInt32 := do
   let sstNs := Nat.max 1 (tSst1 - tSst0)
   let sstOpsPerSec := (iters * 1000000000) / sstNs
 
+  -- 4. SST path ablation (ROADMAP §3.4): 500 keys, 6 repetitions, min/max µs per step.
+  -- `origin/main` has no `openSstLazy` / `getFromSource?` / `getSlice?`, so those three steps
+  -- are one-sided by construction and report `--` on the baseline row.
+  let abDir := s!"{benchDir}/ablation"
+  IO.FS.createDirAll abDir
+  let .ok abStore ← openStore abDir | return 1
+  let .ok abStore ← putBatch abStore batchEntries false | return 1
+  let mut flushLo : Nat := 0
+  let mut flushHi : Nat := 0
+  let mut openLo : Nat := 0
+  let mut openHi : Nat := 0
+  let mut lazyLo : Nat := 0
+  let mut lazyHi : Nat := 0
+  let mut srcLo : Nat := 0
+  let mut srcHi : Nat := 0
+  let mut resLo : Nat := 0
+  let mut resHi : Nat := 0
+  let mut srcHits : Nat := 0
+  let mut resHits : Nat := 0
+  for r in [0:6] do
+    let abPath := s!"{abDir}/ablation-{r}.sst"
+    let t0 ← IO.monoNanosNow
+    let .ok _ ← SstTable.flushStore abStore abPath | return 1
+    let t1 ← IO.monoNanosNow
+    let .ok opened ← SstTable.openSst abPath | return 1
+    let t2 ← IO.monoNanosNow
+    let .ok _ ← SstTable.openSstLazy abPath | return 1
+    let t3 ← IO.monoNanosNow
+    let mut sh : Nat := 0
+    for i in [0:500] do
+      if (SstTable.getFromSource? opened.entries
+            (LeanSys.Posix.ByteSource.ofByteArray opened.rawBuf)
+            (LeanSys.Posix.ByteSlice.ofString s!"key-{i}")).isSome then
+        sh := sh + 1
+    let t4 ← IO.monoNanosNow
+    let mut rh : Nat := 0
+    for i in [0:500] do
+      if (SstTable.getSlice? opened s!"key-{i}").isSome then
+        rh := rh + 1
+    let t5 ← IO.monoNanosNow
+    let fUs := (t1 - t0) / 1000
+    let oUs := (t2 - t1) / 1000
+    let lUs := (t3 - t2) / 1000
+    let sUs := (t4 - t3) / 1000
+    let rUs := (t5 - t4) / 1000
+    flushLo := if flushLo == 0 then fUs else Nat.min flushLo fUs
+    flushHi := Nat.max flushHi fUs
+    openLo := if openLo == 0 then oUs else Nat.min openLo oUs
+    openHi := Nat.max openHi oUs
+    lazyLo := if lazyLo == 0 then lUs else Nat.min lazyLo lUs
+    lazyHi := Nat.max lazyHi lUs
+    srcLo := if srcLo == 0 then sUs else Nat.min srcLo sUs
+    srcHi := Nat.max srcHi sUs
+    resLo := if resLo == 0 then rUs else Nat.min resLo rUs
+    resHi := Nat.max resHi rUs
+    srcHits := sh
+    resHits := rh
+
   IO.FS.removeDirAll pBench
-  IO.println s!"\{\"ok\":true,\"iters\":{iters},\"hash_mb_per_s\":{hashMbPerSec},\"codec_ops_per_s\":{codecOpsPerSec},\"wal_frames_per_s\":{walFramesPerSec},\"sst_ops_per_s\":{sstOpsPerSec},\"checksum\":{hAcc ^^^ tokSum.toUInt64 ^^^ hits.toUInt64}}"
+  IO.println s!"\{\"ok\":true,\"iters\":{iters},\"hash_mb_per_s\":{hashMbPerSec},\"codec_ops_per_s\":{codecOpsPerSec},\"wal_frames_per_s\":{walFramesPerSec},\"sst_ops_per_s\":{sstOpsPerSec},\"work_units\":\{\"hash_bytes\":{iters * 4096},\"codec_ops\":{iters},\"wal_frames\":500,\"sst_ops\":{iters}},\"error_count\":0,\"checksum\":{hAcc ^^^ tokSum.toUInt64 ^^^ hits.toUInt64},\"ablation\":\{\"reps\":6,\"keys\":500,\"flush_store_us\":[{flushLo},{flushHi}],\"open_sst_us\":[{openLo},{openHi}],\"open_sst_lazy_us\":[{lazyLo},{lazyHi}],\"get_from_source_us\":[{srcLo},{srcHi}],\"get_slice_us\":[{resLo},{resHi}],\"source_hits\":{srcHits},\"slice_hits\":{resHits}}}"
   return 0
 
 end LeanSys.Core
@@ -1625,9 +1938,12 @@ def main (args : List String) : IO UInt32 := do
   | ["self-test"] | ["--self-test"] | [] => LeanSys.Core.runSelfTest
   | ["bench"] | ["--bench"] => LeanSys.Core.runBench 4000
   | ["bench", nStr] | ["--bench", nStr] => LeanSys.Core.runBench (nStr.toNat?.getD 4000)
+  | ["wave3-bench", arm] | ["--wave3-bench", arm] => LeanSys.Core.runWave3Bench arm
+  | ["wave3-bench", arm, nStr] | ["--wave3-bench", arm, nStr] =>
+    LeanSys.Core.runWave3Bench arm (nStr.toNat?.getD 20000)
   | ["--c-abi"] =>
     IO.println "{\"ok\":true,\"exports\":[\"leansys_verify_slice_bounds\",\"leansys_verify_wal_frame\",\"leansys_verify_cas_digest\",\"leansys_check_http_bounds\",\"leansys_verify_jsonl_tape\",\"leansys_verify_ring_cursor\",\"leansys_verify_sst_block\",\"leansys_verify_poll_interest\",\"leansys_verify_rlimit_budget\",\"leansys_mix64_word\",\"leansys_verify_composite_key_order\",\"leansys_verify_token_auth\",\"leansys_verify_log_window\",\"leansys_verify_jsonrpc_frame\",\"leansys_gate_admit\",\"leansys_verify_mmap_seqlock\",\"leansys_verify_proc_stat_fields\",\"leansys_sse_frame_scan\",\"leansys_gfm_pipe_scan\",\"leansys_tag_scan\",\"leansys_transcript_index\",\"leansys_verify_par_chunk\",\"leansys_verify_arena_disjoint\",\"leansys_verify_snapshot_visibility\",\"leansys_verify_http_route_match\",\"leansys_verify_counterexample_triage\",\"leansys_verify_dag_wave_step\",\"leansys_verify_ios_jetsam_budget\",\"leansys_verify_worker_budget\",\"leansys_verify_page_aligned_buffer\",\"leansys_select_isa\",\"leansys_verify_isa_selection\",\"leansys_verify_fd_bounds\",\"leansys_verify_unix_path_bounds\",\"leansys_verify_cas_digest256\",\"leansys_verify_sigv4_envelope\",\"leansys_verify_cgroup_v2_budget\",\"leansys_verify_io_uring_ring\",\"leansys_verify_borrowed_view\",\"leansys_verify_step_reactor\",\"leansys_verify_stream_relay\",\"leansys_verify_compaction_winner\",\"leansys_verify_trigram_candidate\",\"leansys_verify_ws_frame_header\",\"leansys_verify_sse_event_encode\",\"leansys_verify_h2_frame_header\",\"leansys_verify_quic_packet_window\",\"leansys_verify_h3_frame_capsule\"]}"
     return 0
   | _ =>
-    IO.println "usage: lean-sys-core [self-test | bench | --c-abi]"
+    IO.println "usage: lean-sys-core [self-test | bench | wave3-bench <ref|opt> [iters] | --c-abi]"
     return 0

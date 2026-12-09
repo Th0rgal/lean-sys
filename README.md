@@ -36,7 +36,14 @@ turbo-lean cache pull
 ./scripts/ci_verify.sh
 ./.lake/build/bin/lean-sys-core self-test
 ./.lake/build/bin/lean-sys-core bench
+
+# 3. Run five paired Wave 3 reference/optimized benchmarks (20k iterations each)
+./bench/wave3_ab.sh
 ```
+
+`bench/wave3_ab.sh` builds the normal `@[csimp]` binary and a source-identical reference binary with the four Wave 3 attributes removed. It runs five interleaved pairs with `LEAN_NUM_THREADS=1`, verifies matching work units and checksums with zero errors, and writes `bench/wave3-results.jsonl` plus `bench/wave3-results.summary.json`. The reference arm is guarded against accidental use from a csimp build.
+
+The checked-in final-source lean.ci evidence from 2026-12-09 is under `bench/evidence/wave3-leanci-2026-12-09/`; verify it with `(cd bench/evidence/wave3-leanci-2026-12-09 && sha256sum -c SHA256SUMS)`. The environment file's embedded self-entry was recorded before final serialization and is stale; the manifest entry for its actual 7577-byte content (`1a11fec83b1eccbf36263042c5e8e0e70143af25dad7808b742ebb98a6d10a14`) is authoritative.
 
 ## The Verity Lean Stack
 
