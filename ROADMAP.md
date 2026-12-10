@@ -1,21 +1,24 @@
-<!-- active-globs: LeanSys/Reactor/**, LeanSys/Net/**, docs/ROADMAP_V2.md -->
+<!-- active-globs: -->
 # `lean-sys` Roadmap & Non-Overlapping Contribution Targets
 
 _Layer 1 — Verified Systems, Storage & Wire Runtime (`0 import Lean`)_
 
 > Architectural & milestone specifications: [`docs/ROADMAP_V2.md`](docs/ROADMAP_V2.md).
 
-This file maps **what is actively in flight** (so contributors do not collide with ongoing waves) and **self-contained targets that are safe to grab right now** via the fast-tracked `tier:mechanical-only` PR lane (see [`CONTRIBUTING.md`](CONTRIBUTING.md)).
+Waves 1–3 from that spec are merged on `main`. This file maps **self-contained targets that are safe to grab right now** via the fast-tracked `tier:mechanical-only` PR lane (see [`CONTRIBUTING.md`](CONTRIBUTING.md)).
 
 ---
 
-## 1. Active Tracks (In-Flight — Avoid Overlapping Here)
+## 1. Completed tracks (merged — not in flight)
 
-PRs touching the active path globs below are automatically tagged `warn:active-overlap` by `.github/workflows/triage.yml`.
-
-| Active Track | Active Path Globs | Current Scope |
+| Track | Merged | What landed |
 | :--- | :--- | :--- |
-| `lean-sys` v2 Event Reactor & Streaming Wire (`#18`) | `LeanSys/Reactor/**`, `LeanSys/Net/**`, `docs/ROADMAP_V2.md` | Verified `epoll`/`kqueue` timer-wheel reactor, `AF_UNIX` IPC, and streaming HTTP/SSE |
+| Spec lock (Revision 6) | [#18](https://github.com/Th0rgal/lean-sys/pull/18) `f5052c4` | Frozen Wave 1–3 contracts and Human Spec Cards |
+| Wave 1 zero-copy / sorted SST lookup | [#20](https://github.com/Th0rgal/lean-sys/pull/20) `1c27f29` | Borrowed spans, `parseSstDirectory?_sorted`, `getFromSource?_sound_sorted` |
+| Wave 2 reactor, `AF_UNIX` uid gate, C mux | [#23](https://github.com/Th0rgal/lean-sys/pull/23) `e180850` | Timer wheel, peer-cred gate, chunked/SSE exact framing |
+| Wave 3 `@[csimp]` hot paths | [#25](https://github.com/Th0rgal/lean-sys/pull/25) `a047001` | Four csimp replacements plus the lean.ci A/B bench |
+
+No path globs are active, so triage does not apply `warn:active-overlap`.
 
 ---
 

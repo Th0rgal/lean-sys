@@ -1,7 +1,7 @@
 # `lean-sys` v2 — Verified Layer-2/3 Runtime Unification Roadmap (Revision 6)
 
-**Status:** `docs/roadmap-v2`, **Revision 6** (locks the Round-4 quorum: empty-chunk encoder, non-vacuous SSE split, fingerprint-only lookup, zero `native_decide`; binds `pushChunkBytes` to `SseSplitSpec`; splits the peer-cred leaf so bit 63 never collides with a `UInt32` uid; Step 0/PR #16 is merged on `main` as `2697f7f5`)
-**Baseline (`main`):** `lean-sys@2697f7f504a6b7d08a239d2be9327807df10631e` (post-PR #16, Step 0 merged) · Lean `v4.36.0` · measured `2026-12-08`
+**Status:** `docs/roadmap-v2`, **Revision 6** (locks the Round-4 quorum: empty-chunk encoder, non-vacuous SSE split, fingerprint-only lookup, zero `native_decide`; binds `pushChunkBytes` to `SseSplitSpec`; splits the peer-cred leaf so bit 63 never collides with a `UInt32` uid; Step 0/PR #16 is merged on `main` as `2697f7f5`). **Waves 1–3 are merged** (status note `2026-12-10`, below). The contract text is unchanged.
+**Baseline of this contract text (`main` at Revision 6):** `lean-sys@2697f7f504a6b7d08a239d2be9327807df10631e` (post-PR #16, Step 0 merged) · Lean `v4.36.0` · measured `2026-12-08`
 **Master host:** `leanci:default` (`4 vCPU / 16 GiB`, `LEAN_NUM_THREADS=1`) — PR #18 executes live on `lean.ci` `boost-jit-*` (`lean-4vcpu-ubuntu-2604`) and the docs fast-pass passes in `8.0 s` (§0.2)
 **External dependencies:** `0` (`lake-manifest.json` `"packages": []`) — **no `Finset`**; every collection below is `List`/`Array`.
 **Companion contracts:** `Th0rgal/lean-native@64bed1f5`, `Th0rgal/turbo-lean@191a0dd2`, `Th0rgal/orb@b6bd622d`, `Th0rgal/lean-ui@948bd6f3`
@@ -24,6 +24,16 @@ Revision 2 repaired the exact failures the quorum found: placeholders (`...`), `
 **Revision 5 locks the Round-4 quorum.** (B1) `encodeChunked ByteArray.empty` no longer double-emits the terminator (`encodeHttpChunk` of an empty slice is already `"0\r\n\r\n"`). (B2) `SseSplitSpec` adds the split law, over-cap rejection, and a non-vacuous single-event emission, so `fun _ _ => none` and the empty-event acceptor are excluded. (B3) `hashIndexLookupByHash` matches the fingerprint only (zero key comparisons) and `hashIndexLookupByHash_exact_on_trace` makes `CollisionFreeOn` load-bearing, with a colliding two-key mutant proved wrong without it. (B4) `compareEntryKeySlice_empty` is kernel-only (`unfold` + `simp`); the document contains zero `native_decide`. (B5) `leanci-ctrl` registered `Th0rgal/lean-sys` and PR #18's docs fast-pass runs live on `boost-jit-*` in `8–9 s`. DeepSeek #1/#2: `@[csimp]` accepts `@X_ref = @X_opt` on any constant, including `ByteArray`/`ByteSlice`; `lean-native --backend=hybrid` lowers scalar `UInt64` kernels and compiles the rest via stock Lean C (`fallback_decls`), which still applies every `@[csimp]` rewrite.
 
 **Revision 6 closes the last Round-4 follow-ups.** `pushChunkBytes_spec` binds the opaque `pushChunkBytes` leaf to `SseSplitSpec`. The single `c_unixPeercred` / `packCred32` word is replaced by two bit-63-safe leaves (`c_unixPeercredUid`, `c_unixPeercredPid`): each success payload is one `UInt32` in bits 31–0, so `packUid32_no_error_collision` shows every uid `0..0xFFFFFFFF` (including Darwin `nobody = 4294967294`) roundtrips through `decodePackedWord` without setting bit 63.
+
+**Shipped on `main` (2026-12-10).** The frozen obligations below are the Revision 6 contract, kept verbatim (including `:= by sorry` inside the contract listings). On current `main` (`81ae59f`) those obligations are merged, `sorry`-free, in tree — not still open work:
+
+| Wave | Merged | Merge commit |
+| --- | --- | --- |
+| 1 — borrowed spans, sorted SST lookup | [#20](https://github.com/Th0rgal/lean-sys/pull/20) | `1c27f29323410d1a10b2eac04a844a2815a58119` |
+| 2 — timer wheel, `AF_UNIX` uid gate, chunked/SSE exact framing, C mux leaves | [#23](https://github.com/Th0rgal/lean-sys/pull/23) | `e180850d97da6305807bcb88a4eb6973d7ab8aa8` |
+| 3 — four `@[csimp]` hot paths and the paired A/B bench | [#25](https://github.com/Th0rgal/lean-sys/pull/25) | `a047001b9076081bf0e2bbd48eb0f3da0c01b670` |
+
+[#35](https://github.com/Th0rgal/lean-sys/pull/35) (`36e6b87`) restored this Revision 6 file onto `main` after it had left the tree; that restore did not reopen the waves. Sections that still say "frozen and unshipped" or "on `feat/wave1-zerocopy-lsm`" describe the contract as locked in Revision 6, not the tree after #20 / #23 / #25.
 
 ---
 
@@ -1413,4 +1423,4 @@ For every Wave 3 rewrite, `bench/wave3_ab.sh` runs **paired** reference and `@[c
 
 1. **Step 0 CI** (PR #16, merged as `2697f7f5`): `< 10 s` docs fast-pass and the `≤ 220` C LOC / semicolon ceiling are **already merged**. Wave 1 adds **`0`** C LOC. **Baseline is GREEN on `ubuntu-24.04` (`106 s` job / `110 s` wall on the pre-merge run).** Run `48057234933` was cancelled at `13:40:17Z` before registration; `leanci-ctrl` has since added `Th0rgal/lean-sys`, and PR #18's docs fast-pass **passes in `8.0 s`** on `boost-jit-*` (`lean-4vcpu-ubuntu-2604`, §0.2).
 2. **Spec Lock** on this Revision 6 SHA before any code PR opens.
-3. Wave 1 → Wave 2 → Wave 3, each gated by §1.1 and its §6 Spec Card. Every frozen obligation is unshipped until its wave PR lands a `sorry`-free proof. Do not move the shim cap again: PR #16 already set `≤ 220`.
+3. Wave 1 → Wave 2 → Wave 3, each gated by §1.1 and its §6 Spec Card. Those waves have landed: #20 (`1c27f29`), #23 (`e180850`), #25 (`a047001`). Do not move the shim cap again: PR #16 already set `≤ 220`.
