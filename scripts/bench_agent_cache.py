@@ -7,6 +7,11 @@ Example: python3 scripts/bench_agent_cache.py --revision <published-main-sha> \
 Run with the Lean toolchain and untrusted sandbox installed. Use the verifier
 and cache client pinned by the CI workflow for the revision being measured.
 Reports one pair; OS page cache is shared. Repeat before claiming a speedup.
+
+Each arm is a fresh detached checkout. Untrusted verification requires the
+static shim archive that CI builds before `turbo-lean build`, so this script
+builds it the same way. `--no-auto-worktree-link` is not used: that opt-out
+refuses both compiling a missing module and restoring one from CAS.
 """
 
 import argparse
@@ -26,6 +31,22 @@ TARGETS = ["LeanSys:c", "+LeanSys.Core:c"]
 
 def run(*args, cwd, env=None):
     return subprocess.check_output(args, cwd=cwd, env=env, text=True).strip()
+
+
+def build_shim(checkout, env):
+    """Match scripts/ci_verify.sh: the untrusted domain will not compile the extern lib."""
+    prefix = run("lean", "--print-prefix", cwd=checkout, env=env)
+    obj_dir = checkout / ".lake" / "build" / "c"
+    lib_dir = checkout / ".lake" / "build" / "lib"
+    obj_dir.mkdir(parents=True, exist_ok=True)
+    lib_dir.mkdir(parents=True, exist_ok=True)
+    obj = obj_dir / "lean_sys_shim.o"
+    archive = lib_dir / "liblean_sys_shim.a"
+    subprocess.check_call(
+        ["cc", "-I" + str(Path(prefix) / "include"), "-O3", "-fPIC", "-c",
+         "c/lean_sys_shim.c", "-o", str(obj)],
+        cwd=checkout, env=env)
+    subprocess.check_call(["ar", "rcs", str(archive), str(obj)], cwd=checkout, env=env)
 
 
 def timed_json(args, cwd, env):
@@ -77,10 +98,11 @@ def main():
             run("git", "clone", "--quiet", "--no-checkout", "--local", str(source),
                 str(checkout), cwd=tmp)
             run("git", "checkout", "--quiet", "--detach", revision, cwd=checkout)
+            build_shim(checkout, env)
             setup_s = round(time.monotonic() - start, 3)
             result["toolchain"] = (checkout / "lean-toolchain").read_text().strip()
             store = str(Path(tmp) / arm)
-            opts = ["--json", "--cache-dir", store, "--no-auto-worktree-link"]
+            opts = ["--json", "--cache-dir", store]
             env["TURBO_LEAN_HOME"] = store
             pull_s = 0
             if arm == "restored":
