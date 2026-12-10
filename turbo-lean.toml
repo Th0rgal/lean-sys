@@ -23,6 +23,9 @@ allow = [
   "LeanSys.Posix=LeanSys.Posix.c_shutdown=leansys_shutdown",
   "LeanSys.Posix=LeanSys.Posix.c_pipeCloexec=leansys_pipe_cloexec",
 ]
+# Cache LeanSys.Posix (and every module importing it) although it declares @[extern]:
+# its module key binds these shim sources, lakefile.lean and its allow entries.
+cache_sources = ["c/**"]
 
 [unsafe]
 allow = [
