@@ -135,12 +135,17 @@ jobs:
       - name: Install elan and Lean 4.36.0 toolchain
         if: ${{ steps.docs.outputs.skip != 'true' }}
         run: |
-          if [ ! -x "$HOME/.elan/bin/lake" ]; then
-            curl https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -sSf | sh -s -- -y --default-toolchain none
-          fi
-          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-          export PATH="$HOME/.elan/bin:$PATH"
+          # Module cache keys hash the Lean binary. lean.ci images ship their own ~/.elan
+          # toolchains, so main and PR runs on different images computed different keys.
+          # Install the official release into a job-local ELAN_HOME on every runner.
+          export ELAN_HOME="$RUNNER_TEMP/elan-official"
+          echo "ELAN_HOME=$ELAN_HOME" >> "$GITHUB_ENV"
+          curl https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -sSf | sh -s -- -y --default-toolchain none --no-modify-path
+          echo "$ELAN_HOME/bin" >> "$GITHUB_PATH"
+          export PATH="$ELAN_HOME/bin:$PATH"
           elan toolchain install "$(cat lean-toolchain)"
+          b="$ELAN_HOME/toolchains/$(tr -d '[:space:]' < lean-toolchain | sed -e 's|/|--|g' -e 's|:|---|g')/bin/lean"
+          echo "Lean binary for module keys: $b sha256=$(sha256sum "$b" | cut -c1-16)"
 
       - name: Install Rust stable toolchain
         if: ${{ steps.docs.outputs.skip != 'true' }}
@@ -261,7 +266,7 @@ jobs:
           TURBO_LEAN_EMIT_C: "1"
           TURBO_LEAN_TRUST_DOMAIN: ${{ steps.cache-trust.outputs.trusted_cache_write == 'true' && 'trusted' || 'untrusted' }}
         run: |
-          export PATH="$HOME/.elan/bin:$PATH"
+          export PATH="$ELAN_HOME/bin:$PATH"
           mkdir -p "$TURBO_LEAN_HOME"
           sudo prlimit --pid=$$ --nofile=131072:131072 || true
           ulimit -n 131072 || ulimit -n "$(ulimit -Hn)"
@@ -272,7 +277,7 @@ jobs:
         env:
           RUSTFLAGS: "-D warnings"
         run: |
-          export PATH="$HOME/.elan/bin:$PATH"
+          export PATH="$ELAN_HOME/bin:$PATH"
           cargo test -- --nocapture
 
       - name: Export verified module cones with the pinned project verifier
@@ -383,12 +388,17 @@ jobs:
 
       - name: Install elan and Lean 4.36.0 toolchain
         run: |
-          if [ ! -x "$HOME/.elan/bin/lake" ]; then
-            curl https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -sSf | sh -s -- -y --default-toolchain none
-          fi
-          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-          export PATH="$HOME/.elan/bin:$PATH"
+          # Module cache keys hash the Lean binary. lean.ci images ship their own ~/.elan
+          # toolchains, so main and PR runs on different images computed different keys.
+          # Install the official release into a job-local ELAN_HOME on every runner.
+          export ELAN_HOME="$RUNNER_TEMP/elan-official"
+          echo "ELAN_HOME=$ELAN_HOME" >> "$GITHUB_ENV"
+          curl https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -sSf | sh -s -- -y --default-toolchain none --no-modify-path
+          echo "$ELAN_HOME/bin" >> "$GITHUB_PATH"
+          export PATH="$ELAN_HOME/bin:$PATH"
           elan toolchain install "$(cat lean-toolchain)"
+          b="$ELAN_HOME/toolchains/$(tr -d '[:space:]' < lean-toolchain | sed -e 's|/|--|g' -e 's|:|---|g')/bin/lean"
+          echo "Lean binary for module keys: $b sha256=$(sha256sum "$b" | cut -c1-16)"
 
       - name: Restore cached turbo-lean CLI binary (read-only)
         id: cache-turbo-bin
@@ -426,7 +436,7 @@ jobs:
           TURBO_LEAN_REMOTE_TOKEN: ""
           TURBO_LEAN_TRUST_DOMAIN: trusted
         run: |
-          export PATH="$HOME/.elan/bin:$PATH"
+          export PATH="$ELAN_HOME/bin:$PATH"
           mkdir -p "$TURBO_LEAN_HOME"
           ulimit -n 131072 || ulimit -n "$(ulimit -Hn)"
           turbo-lean --json cache pull --project-dir . --tag turbo-lean-cache --trust-domain trusted \
