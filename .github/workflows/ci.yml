@@ -18,7 +18,7 @@ env:
 jobs:
   lean-and-rust:
     name: Lean 4.36.0 + C-ABI + Rust Crate Suite
-    runs-on: ${{ (vars.LEAN_SYS_LEAN_RUNNERS == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && 'lean-4vcpu-ubuntu-2604' || 'ubuntu-24.04' }}
+    runs-on: ${{ (vars.LEAN_SYS_LEAN_RUNNERS == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && 'lean-auto-max4c-max8g-ubuntu-2604' || 'ubuntu-24.04' }}
     timeout-minutes: 30
     env:
       TURBO_LEAN_COMMIT: c27459ccc875273542feb96b9dca65f2030a327e
@@ -355,7 +355,7 @@ jobs:
 
   bench:
     name: lean-sys-core bench (non-blocking)
-    runs-on: ${{ (vars.LEAN_SYS_LEAN_RUNNERS == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && 'lean-4vcpu-ubuntu-2604' || 'ubuntu-24.04' }}
+    runs-on: ${{ (vars.LEAN_SYS_LEAN_RUNNERS == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && 'lean-auto-max8c-max8g-ubuntu-2604' || 'ubuntu-24.04' }}
     timeout-minutes: 30
     if: ${{ github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
     env:
